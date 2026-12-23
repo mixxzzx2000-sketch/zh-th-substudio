@@ -1,4 +1,9 @@
 import {
+  memo,
+  type KeyboardEvent,
+  type PointerEvent,
+  type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useMemo,
@@ -6,7 +11,18 @@ import {
   useState,
 } from 'react';
 import {
+  type LucideIcon,
   AlertCircle,
+  AudioLines,
+  ChevronDown,
+  Crosshair,
+  FileText,
+  FolderOpen,
+  Layers3,
+  ShieldCheck,
+  SkipBack,
+  SkipForward,
+  SlidersHorizontal,
   ArrowRight,
   Captions,
   CheckCircle2,
@@ -18,13 +34,12 @@ import {
   Download,
   FileVideo,
   Languages,
-  ListFilter,
   Mic,
   Play,
   RotateCcw,
   Scissors,
   Search,
-  Settings2,
+  Settings,
   Upload,
   X,
 } from 'lucide-react';
@@ -77,7 +92,7 @@ const DISPLAY_MODES: {
   label: string;
 }[] = [
   { value: 'th', label: 'ไทย' },
-  { value: 'both', label: 'จีน + ไทย' },
+  { value: 'both', label: 'จีน+ไทย' },
   { value: 'zh', label: '中文' },
   { value: 'off', label: 'ปิด' },
 ];
@@ -95,13 +110,6 @@ const BATCH_LABELS: Record<BatchState['status'], string> = {
   translating: 'กำลังแปล',
   done: 'สำเร็จ',
   error: 'ผิดพลาด',
-};
-
-const BATCH_COLORS: Record<BatchState['status'], string> = {
-  idle: 'border-white/10 bg-white/[0.03] text-slate-400',
-  translating: 'border-blue-400/40 bg-blue-400/10 text-blue-200',
-  done: 'border-emerald-400/25 bg-emerald-400/10 text-emerald-300',
-  error: 'border-rose-400/35 bg-rose-400/10 text-rose-300',
 };
 
 type ExportMode = Exclude<SubtitleDisplayMode, 'off'>;
@@ -157,7 +165,222 @@ function mergeTranslations(
   );
 }
 
+type Tab = 'cues' | 'batches' | 'export';
+
+type Segment<T extends string> = {
+  value: T;
+  label: string;
+  icon?: LucideIcon;
+  badge?: number;
+};
+
+function SegmentedControl<T extends string>({
+  label, options, value, onChange,
+}: {
+  label: string;
+  options: readonly Segment<T>[];
+  value: T;
+  onChange: (value: T) => void;
+}) {
+  const active = options.findIndex(option => option.value === value);
+
+  return (
+    <div className="segments" role="group" aria-label={label}>
+      <div className="segment-rail">
+        <span aria-hidden="true" className="segment-thumb" style={{
+          width: `${100 / options.length}%`,
+          transform: `translateX(${Math.max(0, active) * 100}%)`,
+        }} />
+        {options.map(({ value: id, label: text, icon: Icon, badge }, index) => (
+          <button type="button" key={id} aria-pressed={id === value}
+            onClick={() => onChange(id)}
+            onKeyDown={event => {
+              if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+              event.preventDefault();
+              const delta = event.key === 'ArrowRight' ? 1 : -1;
+              const next = (index + delta + options.length) % options.length;
+              onChange(options[next].value);
+              event.currentTarget.parentElement?.querySelectorAll('button')[next]?.focus();
+            }}>
+            {Icon && <Icon aria-hidden="true" size={17} />}
+            {text}
+            {badge ? <b className="failure-count" aria-label={`ผิดพลาด ${badge} ชุด`}>{badge}</b> : null}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// A static landscape of fine contours. Only the three background blooms drift.
+const FilmLight = memo(function FilmLight() {
+  return (
+    <svg aria-hidden="true" className="film-light" viewBox="0 0 960 540" preserveAspectRatio="none">
+      <defs>
+        <linearGradient id="crest" x1="0" y1="0" x2="1" y2="0">
+          <stop stopColor="#69dfff" />
+          <stop offset=".24" stopColor="#3385ff" />
+          <stop offset=".50" stopColor="#406bff" stopOpacity=".13" />
+          <stop offset=".75" stopColor="#6486ff" />
+          <stop offset="1" stopColor="#c49dff" />
+        </linearGradient>
+        <linearGradient id="swell" x2="0" y2="1">
+          <stop stopColor="#8bddff" stopOpacity=".48" />
+          <stop offset=".21" stopColor="#0073ff" stopOpacity=".5" />
+          <stop offset="1" stopColor="#0031a2" stopOpacity="0" />
+        </linearGradient>
+        <radialGradient id="tide" cx="82%" cy="18%" r="65%">
+          <stop stopColor="#9788ff" stopOpacity=".65" />
+          <stop offset=".45" stopColor="#4052fc" stopOpacity=".52" />
+          <stop offset="1" stopColor="#1b2653" stopOpacity="0" />
+        </radialGradient>
+      </defs>
+      <path fill="url(#tide)" d="M290 395 C700 357 723 50 985 141 L985 530 H290Z" />
+      <path fill="url(#swell)" d="M-10 250 C178 270 209 452 518 352 S824 170 981 241 V570 H-10Z" />
+      <g fill="none" stroke="url(#crest)" strokeWidth="1.2">
+        {Array.from({ length: 46 }, (_, i) => (
+          <path key={i} opacity={0.78 - i * 0.015}
+            d={`M-20 ${247 + i * 2} C178 ${262 + i * 6} 209 ${452 - i * 3.1} 518 ${352 + i * 1.8} S824 ${170 + i * 6} 981 ${241 + i * 2.5}`} />
+        ))}
+        {Array.from({ length: 48 }, (_, i) => (
+          <path key={i} opacity={0.66 - i * 0.012}
+            d={`M-20 ${406 - i * 2.8} C320 ${199 + i * 4} 371 ${571 - i * 3} 657 ${275 + i * 1.8} S853 ${185 + i * 3} 1000 ${97 + i * 6}`} />
+        ))}
+      </g>
+    </svg>
+  );
+});
+
+const EXPORT_MODES: Segment<ExportMode>[] = DISPLAY_MODES.filter(
+  (mode): mode is Segment<ExportMode> => mode.value !== 'off',
+);
+
+function ProgressTrack({ percent }: { percent: number }) {
+  return (
+    <div role="progressbar" aria-label="ความคืบหน้า" aria-valuemin={0}
+      aria-valuemax={100} aria-valuenow={Math.round(percent)} className="progress-track">
+      <span style={{ transform: `scaleX(${percent / 100})` }} />
+    </div>
+  );
+}
+
+function EmptyState({ kind, title, children }: {
+  kind: Tab;
+  title: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="empty-state">
+      <div className="language-art" aria-hidden="true">
+        <i>{kind === 'cues' ? '中' : kind === 'batches' ? <Layers3 /> : <FileText />}</i>
+        <i>{kind === 'cues' ? 'ก' : kind === 'batches' ? <Languages /> : <Download />}</i>
+      </div>
+      <h2>{title}</h2>
+      <p>{children}</p>
+    </div>
+  );
+}
+
+type DragPart = keyof TrimRange | 'playhead';
+
+function TrimTimeline({
+  duration, range, disabled, onRange, onSeek, playheadRef, videoRef,
+}: {
+  duration: number;
+  range: TrimRange;
+  disabled: boolean;
+  onRange: (part: keyof TrimRange, seconds: number) => void;
+  onSeek: (seconds: number) => void;
+  playheadRef: RefObject<HTMLSpanElement>;
+  videoRef: RefObject<HTMLVideoElement>;
+}) {
+  const railRef = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ id: number; part: DragPart; origin: number; width: number } | null>(null);
+  const fraction = (time: number) => duration > 0 ? time / duration : 0;
+  const start = fraction(range.start);
+  const end = duration ? fraction(range.end) : 1;
+
+  function setTime(part: DragPart, seconds: number) {
+    if (disabled) return;
+    if (part === 'playhead') onSeek(seconds);
+    else onRange(part, seconds);
+  }
+
+  function move(event: PointerEvent<HTMLDivElement>) {
+    const point = drag.current;
+    if (!point || event.pointerId !== point.id) return;
+    const ratio = Math.min(1, Math.max(0, (event.clientX - point.origin) / point.width));
+    setTime(point.part, ratio === 1 ? duration : Math.round(ratio * duration * 100) / 100);
+  }
+
+  function begin(event: PointerEvent<HTMLDivElement>) {
+    if (disabled || !event.isPrimary || event.button !== 0 || !railRef.current) return;
+    const rail = railRef.current.getBoundingClientRect();
+    const target = (event.target as HTMLElement).closest<HTMLElement>('[data-part]');
+    const part = (target?.dataset.part ?? 'playhead') as DragPart;
+    const origin = part === 'playhead' ? rail.left : event.clientX - fraction(range[part]) * rail.width;
+    drag.current = { id: event.pointerId, origin, part, width: rail.width };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    if (part === 'playhead') move(event);
+  }
+
+  function step(event: KeyboardEvent<HTMLElement>, part: DragPart) {
+    const time = part === 'playhead' ? videoRef.current?.currentTime ?? 0 : range[part];
+    const delta = event.shiftKey ? 1 : 0.1;
+    const keys: Record<string, number> = {
+      ArrowLeft: time - delta, ArrowDown: time - delta,
+      ArrowRight: time + delta, ArrowUp: time + delta,
+      Home: 0, End: duration,
+    };
+
+    if (Object.prototype.hasOwnProperty.call(keys, event.key)) {
+      event.preventDefault();
+      setTime(part, keys[event.key]);
+    }
+  }
+
+  return (
+    <div className="timeline" data-disabled={disabled} data-empty={!duration}
+      onPointerDown={begin} onPointerMove={move}
+      onPointerUp={() => { drag.current = null; }}
+      onPointerCancel={() => { drag.current = null; }}
+      onLostPointerCapture={event => {
+        if (event.target === event.currentTarget) drag.current = null;
+      }}>
+      <div className="timeline-rail" ref={railRef}>
+        <span className="trim-band" style={{
+          transform: `translateX(${start * 100}%) scaleX(${end - start})`,
+        }} />
+        <span className="ruler" />
+        <span ref={playheadRef} role="slider" aria-label="ตำแหน่งเล่นวิดีโอ"
+          aria-disabled={disabled} aria-valuemin={0} aria-valuemax={duration}
+          aria-valuenow={videoRef.current?.currentTime || 0}
+          className="playhead" tabIndex={disabled ? -1 : 0}
+          onKeyDown={event => step(event, 'playhead')} />
+        {(['start', 'end'] as const).map(part => (
+          <span className="marker" key={part}
+            style={{ transform: `translateX(${(part === 'start' ? start : end) * 100}%)` }}>
+            <span data-part={part} role="slider" aria-disabled={disabled}
+              aria-label={part === 'start' ? 'จุดเริ่มต้น' : 'จุดสิ้นสุด'}
+              aria-valuemin={part === 'start' ? 0 : Math.min(range.start + 0.1, duration)}
+              aria-valuemax={part === 'end' ? duration : Math.max(0, range.end - 0.1)}
+              aria-valuenow={range[part]} aria-valuetext={editableTime(range[part])}
+              onKeyDown={event => step(event, part)}
+              tabIndex={disabled ? -1 : 0} className="trim-handle">
+              <i />
+            </span>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
+  const [tab, setTab] = useState<Tab>('cues');
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filterRef = useRef<HTMLDivElement>(null);
+  const playheadRef = useRef<HTMLSpanElement>(null);
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -245,8 +468,10 @@ export default function App() {
     [initialStates, batchStates],
   );
 
-  const failedStates = states.filter(state => state.status === 'error');
-  const completedBatches = states.filter(state => state.status === 'done').length;
+  const [failedCount, completedBatches] = useMemo(() => [
+    states.filter(state => state.status === 'error').length,
+    states.filter(state => state.status === 'done').length,
+  ], [states]);
 
   const currentCue = useMemo(() => {
     if (activeCues.length === 0) return undefined;
@@ -401,6 +626,12 @@ export default function App() {
 
     if (!video) return;
 
+    // Keep the playhead on the browser's frame clock without rendering a list per frame.
+    if (playheadRef.current && Number.isFinite(video.duration) && video.duration > 0) {
+      const ratio = Math.min(1, Math.max(0, video.currentTime / video.duration));
+      playheadRef.current.style.transform = `translateX(${ratio * 100}%)`;
+    }
+
     const previewEnd = previewEndRef.current;
 
     if (previewEnd !== null && video.currentTime >= previewEnd) {
@@ -433,7 +664,7 @@ export default function App() {
   }, [playing, syncPlayback]);
 
   useEffect(() => {
-    if (!followPlayback || currentCueId === undefined) return;
+    if (tab !== 'cues' || !followPlayback || currentCueId === undefined) return;
 
     const index = visibleCues.findIndex(cue => cue.id === currentCueId);
 
@@ -468,7 +699,7 @@ export default function App() {
           : 'smooth',
       });
     }
-  }, [currentCueId, currentPage, followPlayback, visibleCues]);
+  }, [currentCueId, currentPage, followPlayback, visibleCues, tab]);
 
   function notify(type: Notice['type'], message: string) {
     setNotice({ type, message });
@@ -543,6 +774,8 @@ export default function App() {
     videoRef.current?.pause();
     previewEndRef.current = null;
 
+    if (playheadRef.current) playheadRef.current.style.transform = 'translateX(0%)';
+    setTab('cues');
     setVideoURL('');
     setFile(next);
     setDuration(0);
@@ -1087,1134 +1320,518 @@ export default function App() {
     );
   }
 
+  useEffect(() => {
+    if (!notice || notice.type === 'error') return;
+    const timer = window.setTimeout(() => setNotice(null), 5200);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
+    if (!filtersOpen) return;
+    function dismiss(event: Event) {
+      if (event.target instanceof Node && !filterRef.current?.contains(event.target)) {
+        setFiltersOpen(false);
+      }
+    }
+    function escape(event: globalThis.KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setFiltersOpen(false);
+        filterRef.current?.querySelector('button')?.focus();
+      }
+    }
+    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('focusin', dismiss);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('focusin', dismiss);
+      document.removeEventListener('keydown', escape);
+    };
+  }, [filtersOpen]);
+
+  const missingKeys = !settings.groqApiKey.trim() || !settings.openrouterApiKey.trim();
+  const tabs: Segment<Tab>[] = [
+    { value: 'cues', label: 'คำบรรยาย', icon: Captions },
+    { value: 'batches', label: 'ชุดแปล', icon: Layers3, badge: failedCount },
+    { value: 'export', label: 'ส่งออก', icon: Download },
+  ];
+
+  // Playback updates the clock independently of the editor rows.
+  const cueRows = useMemo(() => pageCues.map(cue => (
+    <article key={cue.id} data-cue-id={cue.id} className="cue-row"
+      data-current={cue.id === currentCueId} data-filtered={!!cue.filteredOut}>
+      <div className="cue-heading">
+        <button className="cue-time" type="button" disabled={!ready} onClick={() => seekTo(cue.start)}>
+          <span>#{cue.id}</span>
+          {formatDisplayTime(cue.start)} <ArrowRight size={13} /> {formatDisplayTime(cue.end)}
+        </button>
+        <button type="button" className="listen" aria-label={`เล่นบรรทัดที่ ${cue.id}`}
+          disabled={!ready} onClick={() => void playSelection(cue.start, cue.end)}>
+          <Play size={14} fill="currentColor" />
+        </button>
+      </div>
+      {cue.filteredOut && (
+        <p className="warning">
+          {FILTER_REASONS[cue.filterReason ?? ''] ?? cue.filterReason ?? 'ถูกกรองออก'}
+        </p>
+      )}
+      <label className="cue-editor">
+        <span>ZH</span>
+        <textarea lang="zh" rows={2} spellCheck={false} aria-label={`ภาษาจีน บรรทัดที่ ${cue.id}`}
+          value={cue.zh} disabled={isProcessing}
+          onFocus={() => setFollowPlayback(false)}
+          onChange={event => editCue(cue.id, 'zh', event.target.value)}
+          onBlur={reapplyFilter} />
+      </label>
+      <label className="cue-editor thai">
+        <span>TH</span>
+        <textarea lang="th" rows={2} placeholder="คำแปลภาษาไทย" aria-label={`ภาษาไทย บรรทัดที่ ${cue.id}`}
+          value={cue.th} disabled={isProcessing}
+          onFocus={() => {
+            setFollowPlayback(false);
+            if (onlyUntranslated) setOnlyUntranslated(false);
+          }}
+          onChange={event => editCue(cue.id, 'th', event.target.value)} />
+      </label>
+      <div className="confidence">
+        {typeof cue.noSpeechProb === 'number' && <span>No speech {(cue.noSpeechProb * 100).toFixed(1)}%</span>}
+        {typeof cue.avgLogprob === 'number' && <span>Avg logprob {cue.avgLogprob.toFixed(3)}</span>}
+        {cue.th.trim() && <span className="success"><CheckCircle2 size={13} /> แปลแล้ว</span>}
+      </div>
+    </article>
+  )), [pageCues, currentCueId, ready, duration, isProcessing, onlyUntranslated, cues, settings]);
+
+  const batchRows = useMemo(() => states.map(state => {
+    const batch = batches[state.batchIndex];
+    const doneCount = batch.filter(cue => cue.th.trim()).length;
+    const incomplete = state.status === 'done' && doneCount < batch.length;
+
+    return (
+      <article key={state.batchIndex} className="batch-row" data-status={incomplete ? 'partial' : state.status}>
+        <div className="batch-line">
+          <div>
+            <h3>ชุดที่ {state.batchIndex + 1} <small>#{state.startId}–{state.endId}</small></h3>
+            <p><span>{incomplete ? 'คำแปลไม่ครบ' : BATCH_LABELS[state.status]}</span>
+              {' · '}{doneCount}/{batch.length} บรรทัด</p>
+          </div>
+          <button type="button" className="glass-btn" disabled={isProcessing}
+            onClick={() => retryBatch(state.batchIndex)}>
+            <RotateCcw size={16} />{state.status === 'idle' ? 'แปลชุดนี้' : 'ลองใหม่'}
+          </button>
+        </div>
+        {state.errorMessage && <p className="error-text">{state.errorMessage}</p>}
+      </article>
+    );
+  }), [states, batches, initialStates, isProcessing, settings]);
+
   return (
-    <div className="safe-area min-h-screen">
-      <div className="mx-auto max-w-[1800px] space-y-5 px-3 py-4 sm:px-5 lg:px-7">
-        <header className="glass-panel flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5">
-          <div className="flex items-center gap-3">
-            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-blue-300/20 bg-blue-400/10 text-blue-200">
-              <Captions size={27} strokeWidth={1.7} />
-            </div>
+    <div className="studio">
+      <header className="topbar primary-glass" data-processing={isProcessing}>
+        <h1 className="brand">
+          <span className="app-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" fill="currentColor">
+              <path d="M10 5.9c0-1.4 1.5-2.2 2.7-1.5l12 6.8c1.2.7 1.2 2.4 0 3.1l-12 6.8c-1.2.7-2.7-.1-2.7-1.5Z" />
+              <path d="M5 25h9m4 0h9" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" />
+            </svg>
+          </span>
+          <span>ZH→TH SubStudio</span>
+        </h1>
 
-            <div>
-              <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">
-                ZH→TH SubStudio
-              </h1>
-              <p className="text-xs text-studio-muted">
-                Video trimming · Verbatim subtitles
-              </p>
-            </div>
-          </div>
-
-          <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto">
-            <select
-              className="glass-input min-w-0 flex-1 sm:w-60 lg:w-72"
-              aria-label="เลือกโมเดล OpenRouter"
-              value={settings.openrouterModel}
-              disabled={isProcessing}
-              onChange={event => changeModel(event.target.value)}
-            >
-              {modelOptions.map(model => (
-                <option key={model.id} value={model.id}>
-                  {model.label}
-                </option>
-              ))}
+        <div className="utilities">
+          <label className="model-picker control-glass">
+            <Layers3 size={18} />
+            <span>{modelOptions.find(model => model.id === settings.openrouterModel)?.label}</span>
+            <ChevronDown size={16} />
+            <select aria-label="เลือกโมเดล OpenRouter" disabled={isProcessing}
+              value={settings.openrouterModel} onChange={event => changeModel(event.target.value)}>
+              {modelOptions.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
             </select>
+          </label>
+          <button type="button" className="glass-btn circle" aria-label="Release RAM"
+            title="Release RAM" disabled={isProcessing} onClick={releaseMemory}>
+            <Cpu size={20} />
+          </button>
+          <button type="button" className="glass-btn circle" aria-label="ตั้งค่า"
+            title={missingKeys ? 'ตั้งค่า API Key' : 'ตั้งค่า'} disabled={isProcessing}
+            onClick={() => setSettingsOpen(true)}>
+            <Settings size={21} />
+            {missingKeys && <i className="status-dot" aria-hidden="true" />}
+          </button>
+        </div>
+      </header>
 
-            <button
-              type="button"
-              className="glass-btn shrink-0 px-3 text-studio-muted"
-              aria-label="Release RAM"
-              title="Release RAM"
-              disabled={isProcessing}
-              onClick={releaseMemory}
-            >
-              <Cpu size={20} />
+      {isProcessing && (
+        <div className="activity-anchor">
+          <section className="activity primary-glass" aria-label="สถานะการประมวลผล">
+            <div className="activity-symbol"><AudioLines size={23} /></div>
+            <div className="activity-body">
+              <div className="activity-title">
+                <span role="status">{processing.message}</span>
+                <strong>{Math.round(processing.percent)}%</strong>
+              </div>
+              <ProgressTrack percent={processing.percent} />
+              <small>เปิดหน้าจอค้างไว้ระหว่างประมวลผล</small>
+            </div>
+            <button type="button" className="glass-btn cancel-job" onClick={cancelProcessing}>
+              <X size={17} />ยกเลิก
             </button>
+          </section>
+        </div>
+      )}
 
-            <button
-              type="button"
-              className="glass-btn shrink-0 px-3"
-              aria-label="ตั้งค่า"
-              disabled={isProcessing}
-              onClick={() => setSettingsOpen(true)}
-            >
-              <Settings2 size={20} />
-              <span className="hidden md:inline">ตั้งค่า</span>
+      {notice && (
+        <div className="toast-anchor">
+          <div className="toast primary-glass" data-tone={notice.type}
+            role={notice.type === 'error' ? 'alert' : 'status'}>
+            {notice.type === 'success' ? <CheckCircle2 size={20} /> : <AlertCircle size={20} />}
+            <p>{notice.message}</p>
+            <button type="button" className="circle" aria-label="ปิดข้อความ" onClick={() => setNotice(null)}>
+              <X size={18} />
             </button>
           </div>
-        </header>
+        </div>
+      )}
 
-        {isProcessing && (
-          <section
-            className="glass-panel space-y-3 p-4 sm:p-5"
-            aria-live="polite"
-          >
-            <div className="flex items-center justify-between gap-4">
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center justify-between gap-3">
-                  <p className="text-sm font-medium text-blue-100">
-                    {processing.message}
-                  </p>
-                  <span className="tabular-time text-sm text-blue-300">
-                    {Math.round(processing.percent)}%
-                  </span>
-                </div>
+      <main className="workspace grid grid-cols-1 lg:grid-cols-12">
+        <div className="stage lg:col-span-7">
+          <section className="cinema enter" aria-label="วิดีโอต้นฉบับ"
+            data-drag={dragging} data-loaded={!!videoURL}
+            onDragOver={event => {
+              event.preventDefault();
+              if (!isProcessing) setDragging(true);
+            }}
+            onDragLeave={event => {
+              if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+                setDragging(false);
+              }
+            }}
+            onDrop={event => {
+              event.preventDefault();
+              setDragging(false);
+              const next = event.dataTransfer.files[0];
+              if (next && !isProcessing) selectFile(next);
+            }}>
+            <input ref={fileRef} type="file" hidden disabled={isProcessing}
+              accept="video/*,.mp4,.mov,.mkv"
+              onChange={event => {
+                const next = event.target.files?.[0];
+                event.target.value = '';
+                if (next) selectFile(next);
+              }} />
 
-                <div
-                  role="progressbar"
-                  aria-label="ความคืบหน้า"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={Math.round(processing.percent)}
-                  className="mt-3 h-2 overflow-hidden rounded-full bg-white/[0.08]"
-                >
-                  <div
-                    className="glass-transition h-full rounded-full bg-gradient-to-r from-blue-500 via-blue-300 to-cyan-200"
-                    style={{ width: `${processing.percent}%` }}
-                  />
-                </div>
-              </div>
-
-              <button
-                type="button"
-                className="glass-btn shrink-0 border-rose-300/20 text-rose-200"
-                onClick={cancelProcessing}
-              >
-                <X size={18} />
-                ยกเลิก
-              </button>
+            <div className="cinema-screen">
+              {videoURL ? (
+                <>
+                  <video key={videoURL} ref={videoRef} src={videoURL} playsInline controls preload="metadata"
+                    onLoadedMetadata={handleMetadata} onTimeUpdate={syncPlayback}
+                    onSeeked={syncPlayback} onPlay={() => setPlaying(true)}
+                    onPause={() => {
+                      setPlaying(false);
+                      previewEndRef.current = null;
+                      syncPlayback();
+                    }}
+                    onEnded={() => {
+                      setPlaying(false);
+                      previewEndRef.current = null;
+                    }}
+                    onError={() => {
+                      setPlaying(false);
+                      setDuration(0);
+                      notify('error', 'Safari ไม่สามารถเล่นไฟล์นี้ได้ กรุณาตรวจสอบรูปแบบวิดีโอและตัวเข้ารหัส');
+                    }} />
+                  {currentCue && displayMode !== 'off' && (
+                    <div className="cinema-captions" key={currentCue.id}>
+                      {(displayMode === 'both' || displayMode === 'zh') && currentCue.zh &&
+                        <span lang="zh">{currentCue.zh}</span>}
+                      {(displayMode === 'both' || displayMode === 'th') && currentCue.th &&
+                        <span lang="th">{currentCue.th}</span>}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <button type="button" className="drop-target" disabled={isProcessing}
+                  onClick={() => fileRef.current?.click()} aria-label="นำเข้าวิดีโอ">
+                  <FilmLight />
+                  <span className="upload-emblem"><Upload size={32} strokeWidth={1.75} /></span>
+                  <strong>{dragging ? 'ปล่อยไฟล์เพื่อเปิด' : 'นำเข้าวิดีโอ'}</strong>
+                  <span>ลากไฟล์มาวางที่นี่ หรือแตะเพื่อเลือก</span>
+                  <small>MP4 <i /> MOV <i /> MKV</small>
+                </button>
+              )}
             </div>
 
-            <p className="flex items-center gap-2 text-xs text-amber-200/80">
-              <AlertCircle size={15} />
-              เปิดหน้าจอค้างไว้ระหว่างประมวลผล
-            </p>
-          </section>
-        )}
-
-        {notice && (
-          <div
-            role={notice.type === 'error' ? 'alert' : 'status'}
-            className={`glass-card flex items-center gap-3 py-3 ${
-              notice.type === 'error'
-                ? 'border-rose-400/25 text-rose-200'
-                : notice.type === 'success'
-                  ? 'border-emerald-400/20 text-emerald-200'
-                  : 'border-blue-400/20 text-blue-200'
-            }`}
-          >
-            {notice.type === 'success' ? (
-              <CheckCircle2 size={20} className="shrink-0" />
-            ) : (
-              <AlertCircle size={20} className="shrink-0" />
-            )}
-
-            <p className="min-w-0 flex-1 break-words text-sm">
-              {notice.message}
-            </p>
-
-            <button
-              type="button"
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
-              aria-label="ปิดข้อความ"
-              onClick={() => setNotice(null)}
-            >
-              <X size={19} />
+            <button type="button" className="glass-btn file-switch" disabled={isProcessing}
+              onClick={() => fileRef.current?.click()}>
+              <FolderOpen size={17} />{file ? 'เปลี่ยนไฟล์' : 'เลือกไฟล์'}
             </button>
-          </div>
-        )}
 
-        <main className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
-          <div className="min-w-0 space-y-5 lg:col-span-7">
-            <section className="glass-panel space-y-4 p-4 sm:p-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex min-w-0 flex-1 items-center gap-3">
-                  <FileVideo
-                    size={21}
-                    className="shrink-0 text-studio-accent"
-                  />
-
-                  <div className="min-w-0">
-                    <h2 className="truncate font-semibold">
-                      {file?.name ?? 'วิดีโอต้นฉบับ'}
-                    </h2>
-
-                    <p className="text-xs text-studio-muted">
-                      {file
-                        ? `${formatFileSize(file.size)} · ${formatDisplayTime(duration)}`
-                        : 'MP4 · MOV · MKV'}
-                    </p>
-                  </div>
+            <div className="cinema-foot">
+              {file && (
+                <div className="clip-info">
+                  <FileVideo size={17} />
+                  <div><strong title={file.name}>{file.name}</strong>
+                    <small>{formatFileSize(file.size)} · {formatDisplayTime(duration)}</small></div>
                 </div>
+              )}
+              <SegmentedControl<SubtitleDisplayMode> label="ภาษาคำบรรยายบนวิดีโอ" options={DISPLAY_MODES}
+                value={displayMode} onChange={setDisplayMode} />
+            </div>
+          </section>
 
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept="video/*,.mp4,.mov,.mkv"
-                  hidden
-                  disabled={isProcessing}
-                  onChange={event => {
-                    const next = event.target.files?.[0];
-                    event.target.value = '';
-
-                    if (next) selectFile(next);
-                  }}
-                />
-
-                <button
-                  type="button"
-                  className="glass-btn shrink-0"
-                  disabled={isProcessing}
-                  onClick={() => fileRef.current?.click()}
-                >
-                  <Upload size={18} />
-                  {file ? 'เปลี่ยนไฟล์' : 'เลือกไฟล์'}
-                </button>
+          <section className="dock glass-panel enter" aria-label="ตัดวิดีโอและถอดเสียง">
+            <div className="dock-header">
+              <h2><Scissors size={19} />ตัดคลิป</h2>
+              <div className="playback-clock">
+                <span>{formatDisplayTime(currentTime)}</span> / {formatDisplayTime(duration)}
               </div>
+              <button type="button" className="glass-btn preview-btn" disabled={!canProcess}
+                onClick={() => void playSelection(range.start, range.end)}>
+                <Play size={14} fill="currentColor" />พรีวิวช่วง
+              </button>
+              <button type="button" className="glass-btn circle" title="รีเซ็ตช่วงเวลา" aria-label="รีเซ็ตช่วงเวลา"
+                disabled={!ready || isProcessing} onClick={resetRange}><RotateCcw size={17} /></button>
+            </div>
 
-              <div
-                className={`glass-transition relative flex aspect-video w-full items-center justify-center overflow-hidden rounded-2xl border bg-black ${
-                  dragging
-                    ? 'border-blue-300 ring-4 ring-blue-400/15'
-                    : 'border-white/10'
-                }`}
-                onDragOver={event => {
-                  event.preventDefault();
+            <TrimTimeline duration={duration} range={range} disabled={!ready || isProcessing}
+              onRange={updateRange} onSeek={seekTo} playheadRef={playheadRef} videoRef={videoRef} />
 
-                  if (!isProcessing) setDragging(true);
-                }}
-                onDragLeave={() => setDragging(false)}
-                onDrop={event => {
-                  event.preventDefault();
-                  setDragging(false);
+            <div className="trim-fields">
+              {(['start', 'end'] as const).map(key => (
+                <div className="trim-field" key={key}>
+                  <label>
+                    {key === 'start' ? 'เริ่ม' : 'สิ้นสุด'}
+                    <input key={`${key}-${range[key]}`}
+                      type="text" aria-label={key === 'start' ? 'เวลาเริ่ม' : 'เวลาสิ้นสุด'}
+                      defaultValue={editableTime(range[key])} disabled={!ready || isProcessing}
+                      autoComplete="off" spellCheck={false}
+                      onBlur={event => commitTime(key, event.currentTarget)}
+                      onKeyDown={event => {
+                        if (event.key === 'Enter') event.currentTarget.blur();
+                        if (event.key === 'Escape') {
+                          event.currentTarget.value = editableTime(range[key]);
+                          event.currentTarget.blur();
+                        }
+                      }} />
+                  </label>
+                  <button type="button" className="snap-btn" title="ใช้เวลาปัจจุบัน"
+                    aria-label={key === 'start' ? 'ใช้เวลาปัจจุบันเป็นจุดเริ่มต้น' : 'ใช้เวลาปัจจุบันเป็นจุดสิ้นสุด'}
+                    disabled={!ready || isProcessing}
+                    onClick={() => updateRange(key, videoRef.current?.currentTime ?? currentTime)}>
+                    <Crosshair size={17} /><span>ใช้เวลาปัจจุบัน</span>
+                  </button>
+                  <button type="button" className="snap-btn" title="ไปที่จุดนี้"
+                    aria-label={key === 'start' ? 'ไปที่จุดนี้ (เริ่ม)' : 'ไปที่จุดนี้ (สิ้นสุด)'}
+                    disabled={!ready} onClick={() => seekTo(range[key])}>
+                    {key === 'start' ? <SkipBack size={16} /> : <SkipForward size={16} />}
+                    <span>ไปที่จุดนี้</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="range-caption">
+              <Clock3 size={14} /> ระยะเวลาที่เลือก <b>{formatDisplayTime(selectedDuration)}</b>
+            </div>
 
-                  const next = event.dataTransfer.files[0];
+            <div className="dock-actions">
+              <button type="button" className="glass-btn-primary automatic" disabled={!canProcess}
+                onClick={() => transcribe(true)}>
+                <AudioLines size={22} />ถอดเสียงจีนและแปลไทยอัตโนมัติ
+              </button>
+              <button type="button" className="glass-btn" disabled={!canProcess} onClick={() => transcribe(false)}>
+                <Mic size={18} />ถอดเสียงอย่างเดียว
+              </button>
+              <button type="button" className="glass-btn" disabled={!canProcess}
+                title="การตัดแบบไม่เข้ารหัสใหม่อาจเริ่มใกล้คีย์เฟรมของวิดีโอต้นฉบับ" onClick={trimVideo}>
+                <Scissors size={18} />ตัดคลิป Lossless
+              </button>
+              {trimmedVideo && (
+                <>
+                  <button type="button" className="glass-btn download-clip"
+                    onClick={() => downloadFile(trimmedVideo, `${baseName}_trimmed.mp4`, 'video/mp4')}>
+                    <Download size={18} />ดาวน์โหลด MP4 <small>{formatFileSize(trimmedVideo.size)}</small>
+                  </button>
+                  <p className="trim-note">คลิป Lossless อาจเริ่มที่คีย์เฟรมก่อนจุดที่เลือก ทำให้เวลาในไฟล์ SRT คลาดเคลื่อนได้</p>
+                </>
+              )}
+            </div>
+          </section>
+        </div>
 
-                  if (next && !isProcessing) selectFile(next);
-                }}
-              >
-                {videoURL ? (
-                  <>
-                    <video
-                      key={videoURL}
-                      ref={videoRef}
-                      src={videoURL}
-                      playsInline
-                      controls
-                      preload="metadata"
-                      className="h-full w-full object-contain"
-                      onLoadedMetadata={handleMetadata}
-                      onTimeUpdate={syncPlayback}
-                      onSeeked={syncPlayback}
-                      onPlay={() => setPlaying(true)}
-                      onPause={() => {
-                        setPlaying(false);
-                        previewEndRef.current = null;
-                        syncPlayback();
-                      }}
-                      onEnded={() => {
-                        setPlaying(false);
-                        previewEndRef.current = null;
-                      }}
-                      onError={() => {
-                        setPlaying(false);
-                        setDuration(0);
-                        notify(
-                          'error',
-                          'Safari ไม่สามารถเล่นไฟล์นี้ได้ กรุณาตรวจสอบรูปแบบวิดีโอและตัวเข้ารหัส',
-                        );
-                      }}
-                    />
+        <aside className="inspector-frame lg:col-span-5" aria-label="จัดการคำบรรยาย">
+          <div className="inspector glass-panel enter">
+            <SegmentedControl<Tab> label="เครื่องมือคำบรรยาย" options={tabs} value={tab}
+              onChange={next => {
+                setFiltersOpen(false);
+                setTab(next);
+              }} />
 
-                    {displayMode !== 'off' && currentCue && (
-                      <div className="pointer-events-none absolute inset-x-[4%] bottom-[16%] z-10 flex flex-col items-center gap-1 text-center">
-                        {(displayMode === 'both' || displayMode === 'zh') &&
-                          currentCue.zh && (
-                            <div
-                              lang="zh"
-                              className="max-w-full whitespace-pre-wrap break-words rounded-lg bg-black/65 px-3 py-1 text-[clamp(14px,1.8vw,24px)] font-medium leading-snug text-slate-100"
-                              style={{
-                                textShadow: '0 2px 5px rgba(0,0,0,0.95)',
-                              }}
-                            >
-                              {currentCue.zh}
-                            </div>
-                          )}
+            <div className="panes">
+              <section className="pane" aria-label="คำบรรยาย" aria-hidden={tab !== 'cues'}
+                ref={element => { if (element) element.inert = tab !== 'cues'; }}>
+                <dl className="stats">
+                  <div><dt>ใช้งาน</dt><dd>{activeCues.length}</dd></div>
+                  <div><dt>แปลแล้ว</dt><dd>{translatedCount}</dd></div>
+                  <div><dt>ถูกกรอง</dt><dd>{filteredCount}</dd></div>
+                </dl>
 
-                        {(displayMode === 'both' || displayMode === 'th') &&
-                          currentCue.th && (
-                            <div
-                              lang="th"
-                              className="max-w-full whitespace-pre-wrap break-words rounded-lg bg-black/70 px-3 py-1 text-[clamp(16px,2.1vw,29px)] font-semibold leading-snug text-white"
-                              style={{
-                                textShadow: '0 2px 5px rgba(0,0,0,0.95)',
-                              }}
-                            >
-                              {currentCue.th}
-                            </div>
-                          )}
+                <div className="search-line">
+                  <label className="search-box">
+                    <Search size={19} />
+                    <input type="search" placeholder="ค้นหาคำบรรยาย" aria-label="ค้นหาภาษาจีน ไทย หรือเลขบรรทัด"
+                      value={search} onChange={event => {
+                        setSearch(event.target.value);
+                        setPage(0);
+                        setFollowPlayback(false);
+                      }} />
+                  </label>
+                  <div ref={filterRef}>
+                    <button className="glass-btn circle" type="button" aria-label="ตัวกรองคำบรรยาย"
+                      aria-expanded={filtersOpen} aria-controls="cue-filters"
+                      onClick={() => setFiltersOpen(previous => !previous)}>
+                      <SlidersHorizontal size={18} />
+                      {(showFiltered || onlyUntranslated) && <i className="status-dot" />}
+                    </button>
+                    {filtersOpen && (
+                      <div id="cue-filters" className="filter-menu primary-glass">
+                        <label className="glass-toggle">กรองข้อความหลอน
+                          <input type="checkbox" role="switch" checked={settings.enableHallucinationFilter}
+                            disabled={isProcessing} onChange={toggleFilter} />
+                        </label>
+                        <label className="glass-toggle">แสดงบรรทัดที่ถูกกรอง
+                          <input type="checkbox" role="switch" checked={showFiltered}
+                            onChange={event => { setShowFiltered(event.target.checked); setPage(0); }} />
+                        </label>
+                        <label className="glass-toggle">เฉพาะบรรทัดที่ยังไม่แปล
+                          <input type="checkbox" role="switch" checked={onlyUntranslated}
+                            onChange={event => { setOnlyUntranslated(event.target.checked); setPage(0); }} />
+                        </label>
+                        <label className="glass-toggle">เลื่อนตามวิดีโอ
+                          <input type="checkbox" role="switch" checked={followPlayback}
+                            onChange={event => setFollowPlayback(event.target.checked)} />
+                        </label>
                       </div>
                     )}
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    className="glass-transition flex h-full w-full flex-col items-center justify-center gap-4 bg-gradient-to-br from-slate-900/90 to-[#080d18] px-5"
-                    disabled={isProcessing}
-                    onClick={() => fileRef.current?.click()}
-                  >
-                    <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-blue-200/15 bg-blue-300/10 text-blue-200">
-                      <Upload size={30} strokeWidth={1.5} />
-                    </div>
-
-                    <div className="space-y-1">
-                      <p className="font-medium text-slate-100 sm:text-lg">
-                        แตะเพื่อเลือกวิดีโอ
-                      </p>
-                      <p className="text-sm text-studio-muted">
-                        หรือลากไฟล์มาวางที่นี่
-                      </p>
-                    </div>
-                  </button>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="tabular-time flex items-center gap-2 text-sm">
-                  <Clock3 size={16} className="text-studio-muted" />
-                  <span className="text-blue-200">
-                    {formatDisplayTime(currentTime)}
-                  </span>
-                  <span className="text-slate-600">/</span>
-                  <span className="text-studio-muted">
-                    {formatDisplayTime(duration)}
-                  </span>
+                  </div>
                 </div>
 
-                <div
-                  className="grid grid-cols-4 gap-1.5"
-                  aria-label="ภาษาคำบรรยายบนวิดีโอ"
-                >
-                  {DISPLAY_MODES.map(mode => (
-                    <button
-                      key={mode.value}
-                      type="button"
-                      className="glass-btn px-2 text-xs sm:px-3 sm:text-sm"
-                      aria-pressed={displayMode === mode.value}
-                      onClick={() => setDisplayMode(mode.value)}
-                    >
-                      {mode.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </section>
-
-            <section className="glass-panel space-y-5 p-4 sm:p-5">
-              <div className="flex items-center justify-between gap-3">
-                <h2 className="flex items-center gap-2 font-semibold">
-                  <Scissors size={20} className="text-studio-accent" />
-                  เลือกช่วงวิดีโอ
-                </h2>
-
-                <button
-                  type="button"
-                  className="glass-btn px-3 text-sm"
-                  disabled={!ready || isProcessing}
-                  onClick={resetRange}
-                >
-                  <RotateCcw size={16} />
-                  รีเซ็ต
-                </button>
-              </div>
-
-              <div className="glass-card space-y-4">
-                <div className="flex items-center justify-between gap-3 text-sm">
-                  <span className="text-studio-muted">ระยะเวลาที่เลือก</span>
-                  <span className="tabular-time font-medium text-blue-200">
-                    {formatDisplayTime(selectedDuration)}
-                  </span>
-                </div>
-
-                <div className="relative h-2 overflow-hidden rounded-full bg-white/10">
-                  {duration > 0 && (
-                    <>
-                      <div
-                        className="absolute inset-y-0 rounded-full bg-gradient-to-r from-blue-500 to-cyan-300"
-                        style={{
-                          left: `${(range.start / duration) * 100}%`,
-                          width: `${(selectedDuration / duration) * 100}%`,
-                        }}
-                      />
-
-                      <div
-                        className="absolute inset-y-0 w-0.5 bg-white"
-                        style={{
-                          left: `${Math.min(99.8, (currentTime / duration) * 100)}%`,
-                        }}
-                      />
-                    </>
+                <div ref={listRef} className="scroll-area cue-list"
+                  onTouchMove={() => { if (followPlayback) setFollowPlayback(false); }}>
+                  {pageCues.length ? cueRows : (
+                    <EmptyState kind="cues" title={cues.length ? 'ไม่พบบรรทัดที่ตรงกัน' : 'ยังไม่มีคำบรรยาย'}>
+                      {cues.length ? 'ลองล้างคำค้นหาหรือเปลี่ยนตัวกรอง' : 'เลือกวิดีโอแล้วเริ่มถอดเสียงเพื่อดูคำบรรยายที่นี่'}
+                    </EmptyState>
                   )}
                 </div>
 
-                {(['start', 'end'] as const).map(key => (
-                  <div key={key} className="space-y-2">
-                    <div className="flex items-center justify-between gap-3">
-                      <label
-                        htmlFor={`range-${key}`}
-                        className="text-sm font-medium text-slate-300"
-                      >
-                        {key === 'start' ? 'จุดเริ่มต้น' : 'จุดสิ้นสุด'}
-                      </label>
-
-                      <span className="tabular-time text-sm text-blue-200">
-                        {editableTime(range[key])}
-                      </span>
-                    </div>
-
-                    <input
-                      id={`range-${key}`}
-                      type="range"
-                      className="h-11 w-full cursor-pointer accent-blue-300"
-                      min={0}
-                      max={duration || 1}
-                      step={0.01}
-                      value={range[key]}
-                      disabled={!ready || isProcessing}
-                      onChange={event =>
-                        updateRange(key, Number(event.target.value))
-                      }
-                    />
-                  </div>
-                ))}
-
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  {(['start', 'end'] as const).map(key => (
-                    <div key={key} className="min-w-0 space-y-2">
-                      <label className="glass-label">
-                        {key === 'start' ? 'เวลาเริ่ม' : 'เวลาสิ้นสุด'}
-
-                        <input
-                          key={`${key}-${range[key]}`}
-                          type="text"
-                          className="glass-input tabular-time text-center"
-                          defaultValue={editableTime(range[key])}
-                          disabled={!ready || isProcessing}
-                          autoComplete="off"
-                          spellCheck={false}
-                          onBlur={event => commitTime(key, event.currentTarget)}
-                          onKeyDown={event => {
-                            if (event.key === 'Enter') {
-                              event.currentTarget.blur();
-                            }
-
-                            if (event.key === 'Escape') {
-                              event.currentTarget.value = editableTime(range[key]);
-                              event.currentTarget.blur();
-                            }
-                          }}
-                        />
-                      </label>
-
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          className="glass-btn px-2 text-xs"
-                          disabled={!ready || isProcessing}
-                          onClick={() =>
-                            updateRange(
-                              key,
-                              videoRef.current?.currentTime ?? currentTime,
-                            )
-                          }
-                        >
-                          ใช้เวลาปัจจุบัน
-                        </button>
-
-                        <button
-                          type="button"
-                          className="glass-btn px-2 text-xs"
-                          disabled={!ready}
-                          onClick={() => seekTo(range[key])}
-                        >
-                          <ArrowRight size={15} />
-                          ไปที่จุดนี้
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <button
-                  type="button"
-                  className="glass-btn"
-                  disabled={!canProcess}
-                  onClick={() => void playSelection(range.start, range.end)}
-                >
-                  <Play size={18} />
-                  พรีวิวช่วงที่เลือก
-                </button>
-
-                <button
-                  type="button"
-                  className="glass-btn-primary"
-                  disabled={!canProcess}
-                  onClick={trimVideo}
-                >
-                  <Scissors size={18} />
-                  ตัดวิดีโอ Lossless
-                </button>
-              </div>
-
-              <p className="text-xs leading-6 text-studio-muted">
-                การตัดแบบไม่เข้ารหัสใหม่อาจเริ่มใกล้คีย์เฟรมของวิดีโอต้นฉบับ
-              </p>
-
-              {trimmedVideo && (
-                <div className="glass-card flex flex-wrap items-center justify-between gap-3 border-emerald-400/20">
-                  <div>
-                    <p className="flex items-center gap-2 text-sm font-medium text-emerald-200">
-                      <CheckCircle2 size={17} />
-                      ไฟล์ MP4 พร้อมแล้ว
-                    </p>
-                    <p className="mt-1 text-xs text-studio-muted">
-                      {formatFileSize(trimmedVideo.size)}
-                    </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    className="glass-btn-primary"
-                    onClick={() =>
-                      downloadFile(
-                        trimmedVideo,
-                        `${baseName}_trimmed.mp4`,
-                        'video/mp4',
-                      )
-                    }
-                  >
-                    <Download size={18} />
-                    ดาวน์โหลด MP4
-                  </button>
-                </div>
-              )}
-            </section>
-
-            <section className="glass-panel space-y-4 p-4 sm:p-5">
-              <div className="flex items-center gap-2">
-                <Mic size={21} className="text-studio-accent" />
-                <h2 className="font-semibold">ถอดเสียงและแปลภาษา</h2>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div className="glass-card min-w-0 p-4">
-                  <p className="text-xs text-studio-muted">Groq Whisper</p>
-                  <p className="mt-1 truncate text-sm font-medium">
-                    {settings.groqModel}
-                  </p>
-                  <p
-                    className={`mt-2 text-xs ${
-                      settings.groqApiKey.trim()
-                        ? 'text-emerald-300'
-                        : 'text-amber-200'
-                    }`}
-                  >
-                    {settings.groqApiKey.trim() ? 'ตั้งค่า API Key แล้ว' : 'ยังไม่มี API Key'}
-                  </p>
-                </div>
-
-                <div className="glass-card min-w-0 p-4">
-                  <p className="text-xs text-studio-muted">OpenRouter</p>
-                  <p
-                    className="mt-1 truncate text-sm font-medium"
-                    title={settings.openrouterModel}
-                  >
-                    {settings.openrouterModel}
-                  </p>
-                  <p
-                    className={`mt-2 text-xs ${
-                      settings.openrouterApiKey.trim()
-                        ? 'text-emerald-300'
-                        : 'text-amber-200'
-                    }`}
-                  >
-                    {settings.openrouterApiKey.trim() ? 'ตั้งค่า API Key แล้ว' : 'ยังไม่มี API Key'}
-                  </p>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                className="glass-btn-primary w-full py-4"
-                disabled={!canProcess}
-                onClick={() => transcribe(true)}
-              >
-                <Languages size={21} />
-                ถอดเสียงจีนและแปลไทยอัตโนมัติ
-              </button>
-
-              <div className="grid grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  className="glass-btn px-3"
-                  disabled={!canProcess}
-                  onClick={() => transcribe(false)}
-                >
-                  <Mic size={18} />
-                  ถอดเสียงอย่างเดียว
-                </button>
-
-                <button
-                  type="button"
-                  className="glass-btn px-3"
-                  disabled={!activeCues.length || isProcessing}
-                  onClick={translateAll}
-                >
-                  <Languages size={18} />
-                  แปลทุกชุด
-                </button>
-              </div>
-
-              <p className="text-xs leading-6 text-studio-muted">
-                ตัดวิดีโอและแยกเสียงบนอุปกรณ์
-                การถอดเสียงจะส่งไฟล์เสียงไปยัง Groq
-                และการแปลจะส่งข้อความไปยัง OpenRouter
-              </p>
-            </section>
-
-            {states.length > 0 && (
-              <section className="glass-panel space-y-4 p-4 sm:p-5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <h2 className="flex items-center gap-2 font-semibold">
-                    <Languages size={20} className="text-studio-accent" />
-                    สถานะการแปล
-                  </h2>
-
-                  <span className="tabular-time text-sm text-studio-muted">
-                    {completedBatches}/{states.length} ชุด
-                  </span>
-                </div>
-
-                <div className="h-2 overflow-hidden rounded-full bg-white/10">
-                  <div
-                    className="glass-transition h-full rounded-full bg-emerald-300/80"
-                    style={{
-                      width: `${(completedBatches / states.length) * 100}%`,
-                    }}
-                  />
-                </div>
-
-                <div className="flex flex-wrap gap-2 text-xs text-studio-muted">
-                  <span className="rounded-full bg-white/5 px-3 py-2">
-                    {settings.batchSize} บรรทัด/ชุด
-                  </span>
-
-                  <span className="rounded-full bg-white/5 px-3 py-2">
-                    Context 3 บรรทัด
-                  </span>
-
-                  <span className="rounded-full bg-white/5 px-3 py-2">
-                    {settings.tonePreset}
-                  </span>
-
-                  {failedStates.length > 0 && (
-                    <span className="rounded-full bg-rose-400/10 px-3 py-2 text-rose-300">
-                      ผิดพลาด {failedStates.length} ชุด
-                    </span>
-                  )}
-                </div>
-
-                <div className="glass-scroll max-h-[420px] space-y-2">
-                  {states.map(state => {
-                    const batch = batches[state.batchIndex];
-
-                    const doneCount = batch.filter(cue => cue.th.trim()).length;
-
-                    const incomplete =
-                      state.status === 'done' && doneCount < batch.length;
-
-                    return (
-                      <div
-                        key={state.batchIndex}
-                        className={`glass-transition rounded-2xl border p-3 ${
-                          incomplete
-                            ? 'border-amber-400/25 bg-amber-400/10 text-amber-200'
-                            : BATCH_COLORS[state.status]
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="min-w-0">
-                            <p className="text-sm font-medium">
-                              ชุดที่ {state.batchIndex + 1}
-                              <span className="ml-2 text-xs opacity-75">
-                                #{state.startId}–{state.endId}
-                              </span>
-                            </p>
-
-                            <p className="mt-1 text-xs">
-                              {incomplete
-                                ? 'คำแปลไม่ครบ'
-                                : BATCH_LABELS[state.status]}
-                              {' · '}
-                              {doneCount}/{batch.length} บรรทัด
-                            </p>
-                          </div>
-
-                          <button
-                            type="button"
-                            className="glass-btn shrink-0 px-3 text-xs"
-                            disabled={isProcessing}
-                            onClick={() => retryBatch(state.batchIndex)}
-                          >
-                            <RotateCcw size={16} />
-                            {state.status === 'idle' ? 'แปลชุดนี้' : 'ลองใหม่'}
-                          </button>
-                        </div>
-
-                        {state.errorMessage && (
-                          <p className="mt-2 break-words text-xs leading-5 text-rose-200">
-                            {state.errorMessage}
-                          </p>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-            )}
-          </div>
-
-          <div className="min-w-0 space-y-5 lg:col-span-5">
-            <section className="glass-panel space-y-4 p-4 sm:p-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="flex items-center gap-2 font-semibold">
-                  <Captions size={21} className="text-studio-accent" />
-                  คำบรรยาย
-                </h2>
-
-                <span className="tabular-time rounded-full border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-studio-muted">
-                  {cues.length} บรรทัด
-                </span>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                <div className="glass-card min-w-0 p-3 text-center">
-                  <p className="tabular-time text-2xl font-semibold text-blue-200">
-                    {activeCues.length}
-                  </p>
-                  <p className="mt-1 text-xs text-studio-muted">ใช้งาน</p>
-                </div>
-
-                <div className="glass-card min-w-0 p-3 text-center">
-                  <p className="tabular-time text-2xl font-semibold text-emerald-300">
-                    {translatedCount}
-                  </p>
-                  <p className="mt-1 text-xs text-studio-muted">แปลแล้ว</p>
-                </div>
-
-                <div className="glass-card min-w-0 p-3 text-center">
-                  <p className="tabular-time text-2xl font-semibold text-amber-200">
-                    {filteredCount}
-                  </p>
-                  <p className="mt-1 text-xs text-studio-muted">ถูกกรอง</p>
-                </div>
-              </div>
-
-              {transcriptRange && (
-                <p className="tabular-time text-xs text-studio-muted">
-                  ช่วงที่ถอดเสียง {editableTime(transcriptRange.start)}
-                  {' – '}
-                  {editableTime(transcriptRange.end)}
-                </p>
-              )}
-
-              <div className="glass-card space-y-2 p-4">
-                <label className="glass-toggle">
-                  <span className="flex items-center gap-2">
-                    <ListFilter size={17} className="text-studio-accent" />
-                    กรองข้อความหลอน
-                  </span>
-
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    checked={settings.enableHallucinationFilter}
-                    disabled={isProcessing}
-                    onChange={toggleFilter}
-                  />
-                </label>
-
-                <label className="glass-toggle">
-                  แสดงบรรทัดที่ถูกกรอง
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    checked={showFiltered}
-                    onChange={event => {
-                      setShowFiltered(event.target.checked);
-                      setPage(0);
-                    }}
-                  />
-                </label>
-
-                <label className="glass-toggle">
-                  เฉพาะบรรทัดที่ยังไม่แปล
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    checked={onlyUntranslated}
-                    onChange={event => {
-                      setOnlyUntranslated(event.target.checked);
-                      setPage(0);
-                    }}
-                  />
-                </label>
-
-                <label className="glass-toggle">
-                  เลื่อนตามวิดีโอ
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    checked={followPlayback}
-                    onChange={event => setFollowPlayback(event.target.checked)}
-                  />
-                </label>
-              </div>
-
-              <div className="relative">
-                <Search
-                  size={18}
-                  className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-studio-muted"
-                />
-
-                <input
-                  type="search"
-                  className="glass-input pl-11"
-                  placeholder="ค้นหาภาษาจีน ไทย หรือเลขบรรทัด"
-                  aria-label="ค้นหาคำบรรยาย"
-                  value={search}
-                  onChange={event => {
-                    setSearch(event.target.value);
-                    setPage(0);
-                    setFollowPlayback(false);
-                  }}
-                />
-              </div>
-
-              {visibleCues.length > 0 && (
-                <div className="flex items-center justify-between gap-2">
-                  <p className="tabular-time text-xs text-studio-muted">
-                    {currentPage * PAGE_SIZE + 1}–
-                    {Math.min((currentPage + 1) * PAGE_SIZE, visibleCues.length)}
-                    {' / '}
-                    {visibleCues.length}
-                  </p>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      className="glass-btn px-3"
-                      aria-label="หน้าก่อนหน้า"
-                      disabled={currentPage === 0}
-                      onClick={() => changePage(currentPage - 1)}
-                    >
+                {visibleCues.length > 0 && (
+                  <nav className="pagination" aria-label="หน้าคำบรรยาย">
+                    <span>{currentPage * PAGE_SIZE + 1}–{Math.min((currentPage + 1) * PAGE_SIZE, visibleCues.length)}
+                      {' / '}{visibleCues.length} บรรทัด</span>
+                    <button type="button" className="glass-btn circle" aria-label="หน้าก่อนหน้า"
+                      disabled={currentPage === 0} onClick={() => changePage(currentPage - 1)}>
                       <ChevronLeft size={18} />
                     </button>
-
-                    <span className="tabular-time text-xs text-slate-300">
-                      {currentPage + 1}/{pageCount}
-                    </span>
-
-                    <button
-                      type="button"
-                      className="glass-btn px-3"
-                      aria-label="หน้าถัดไป"
-                      disabled={currentPage >= pageCount - 1}
-                      onClick={() => changePage(currentPage + 1)}
-                    >
+                    <b>{currentPage + 1}/{pageCount}</b>
+                    <button type="button" className="glass-btn circle" aria-label="หน้าถัดไป"
+                      disabled={currentPage >= pageCount - 1} onClick={() => changePage(currentPage + 1)}>
                       <ChevronRight size={18} />
+                    </button>
+                  </nav>
+                )}
+              </section>
+
+              <section className="pane" aria-label="ชุดแปล" aria-hidden={tab !== 'batches'}
+                ref={element => { if (element) element.inert = tab !== 'batches'; }}>
+                <div className="batch-overview">
+                  <div className="batch-line">
+                    <h2>ความคืบหน้า</h2>
+                    <b>{completedBatches}/{states.length} ชุด</b>
+                  </div>
+                  <ProgressTrack percent={states.length ? (completedBatches / states.length) * 100 : 0} />
+                  <div className="chips">
+                    <span>{settings.batchSize} บรรทัด/ชุด</span>
+                    <span>บริบท 3 บรรทัด</span>
+                    <span>{settings.tonePreset}</span>
+                  </div>
+                  <button type="button" className="glass-btn-primary" disabled={!activeCues.length || isProcessing}
+                    onClick={translateAll}><Languages size={20} />แปลทุกชุด</button>
+                </div>
+                <div className="scroll-area batch-list">
+                  {states.length ? batchRows : (
+                    <EmptyState kind="batches" title="ยังไม่มีชุดแปล">
+                      เมื่อถอดเสียงแล้ว บรรทัดที่ผ่านตัวกรองจะถูกแบ่งเป็นชุดที่นี่
+                    </EmptyState>
+                  )}
+                </div>
+              </section>
+
+              <section className="pane" aria-label="ส่งออก" aria-hidden={tab !== 'export'}
+                ref={element => { if (element) element.inert = tab !== 'export'; }}>
+                <div className="scroll-area export-options">
+                  <h2>ภาษาของไฟล์ SRT</h2>
+                  <SegmentedControl<ExportMode> label="ภาษาสำหรับส่งออก" options={EXPORT_MODES}
+                    value={exportMode} onChange={setExportMode} />
+                  <label className="glass-toggle">
+                    เริ่มเวลาตามคลิปที่ตัด (00:00)
+                    <input type="checkbox" role="switch" checked={relativeTime}
+                      onChange={event => setRelativeTime(event.target.checked)} />
+                  </label>
+                  <p className="subtext">
+                    {relativeTime
+                      ? `หักเวลาเริ่มต้น ${editableTime(transcriptRange?.start ?? 0)} ออกจากคำบรรยาย`
+                      : 'ใช้เวลาเดิมของวิดีโอต้นฉบับ'}
+                  </p>
+                  {transcriptRange && (
+                    <p className="subtext">ช่วงที่ถอดเสียง {editableTime(transcriptRange.start)} – {editableTime(transcriptRange.end)}</p>
+                  )}
+                  {relativeTime && transcriptRange &&
+                    (Math.abs(range.start - transcriptRange.start) > 0.001 ||
+                      Math.abs(range.end - transcriptRange.end) > 0.001) && (
+                      <p className="warning">
+                        ช่วงเวลาปัจจุบันต่างจากช่วงที่ถอดเสียง ไฟล์ SRT จะอ้างอิงช่วงที่ถอดเสียง
+                      </p>
+                    )}
+                  {exportMode === 'th' && activeCues.length > translatedCount && (
+                    <p className="warning">
+                      ยังไม่มีคำแปล {activeCues.length - translatedCount} บรรทัด ไฟล์ภาษาไทยจะข้ามบรรทัดที่ว่าง
+                    </p>
+                  )}
+                  {srtContent ? (
+                    <details className="srt-drawer" open>
+                      <summary><FileText size={18} />พรีวิวไฟล์ SRT<ChevronDown size={17} /></summary>
+                      <pre>{srtContent}</pre>
+                    </details>
+                  ) : (
+                    <EmptyState kind="export" title="ยังไม่มีข้อความสำหรับส่งออก">
+                      คำบรรยายในภาษาที่เลือกจะแสดงที่นี่
+                    </EmptyState>
+                  )}
+                </div>
+                <div className="export-footer">
+                  <p className="subtext">UTF-8 · เรียงเลขใหม่และข้ามบรรทัดที่ถูกกรอง</p>
+                  <div>
+                    <button type="button" className="glass-btn" disabled={!srtContent} onClick={() => void copySrt()}>
+                      <Copy size={17} />คัดลอก SRT
+                    </button>
+                    <button type="button" className="glass-btn-primary" disabled={!srtContent}
+                      onClick={() => downloadSrt(exportMode)}>
+                      <Download size={18} />ดาวน์โหลด .srt
                     </button>
                   </div>
                 </div>
-              )}
-
-              <div
-                ref={listRef}
-                className="glass-scroll max-h-[65dvh] space-y-3 pr-1 lg:max-h-[78dvh]"
-                onTouchMove={() => {
-                  if (followPlayback) setFollowPlayback(false);
-                }}
-              >
-                {pageCues.length === 0 ? (
-                  <div className="flex min-h-64 flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-white/10 px-6 text-center">
-                    <Captions
-                      size={42}
-                      strokeWidth={1.3}
-                      className="text-slate-500"
-                    />
-
-                    <p className="text-sm text-slate-300">
-                      {cues.length
-                        ? 'ไม่พบบรรทัดที่ตรงกับตัวกรอง'
-                        : 'ยังไม่มีคำบรรยาย'}
-                    </p>
-
-                    <p className="max-w-xs text-xs leading-6 text-studio-muted">
-                      {cues.length
-                        ? 'ลองล้างคำค้นหาหรือเปลี่ยนตัวกรอง'
-                        : 'เลือกวิดีโอ กำหนดช่วงเวลา แล้วเริ่มถอดเสียงภาษาจีน'}
-                    </p>
-                  </div>
-                ) : (
-                  pageCues.map(cue => {
-                    const selected = cue.id === currentCueId;
-
-                    return (
-                      <article
-                        key={cue.id}
-                        data-cue-id={cue.id}
-                        className={`glass-card space-y-3 p-4 ${
-                          selected
-                            ? 'border-blue-300/45 bg-blue-400/10 ring-1 ring-blue-300/15'
-                            : cue.filteredOut
-                              ? 'border-amber-400/15 bg-amber-400/[0.04]'
-                              : ''
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            className="flex min-h-11 min-w-0 flex-1 flex-wrap items-center gap-2 text-left"
-                            disabled={!ready}
-                            onClick={() => seekTo(cue.start)}
-                          >
-                            <span
-                              className={`tabular-time rounded-lg px-2 py-1 text-xs ${
-                                selected
-                                  ? 'bg-blue-300/20 text-blue-100'
-                                  : 'bg-white/5 text-slate-400'
-                              }`}
-                            >
-                              #{cue.id}
-                            </span>
-
-                            <span className="tabular-time text-xs text-blue-200">
-                              {formatDisplayTime(cue.start)}
-                              {' – '}
-                              {formatDisplayTime(cue.end)}
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            className="glass-btn shrink-0 px-3"
-                            aria-label={`เล่นบรรทัดที่ ${cue.id}`}
-                            disabled={!ready}
-                            onClick={() => void playSelection(cue.start, cue.end)}
-                          >
-                            <Play size={16} />
-                          </button>
-                        </div>
-
-                        {cue.filteredOut && (
-                          <p className="flex items-center gap-2 text-xs text-amber-200">
-                            <ListFilter size={14} />
-                            {FILTER_REASONS[cue.filterReason ?? ''] ??
-                              cue.filterReason ??
-                              'ถูกกรองออก'}
-                          </p>
-                        )}
-
-                        <label className="glass-label">
-                          <span className="flex items-center justify-between text-xs text-studio-muted">
-                            <span>中文</span>
-
-                            {typeof cue.noSpeechProb === 'number' && (
-                              <span className="tabular-time">
-                                No speech {(cue.noSpeechProb * 100).toFixed(1)}%
-                              </span>
-                            )}
-                          </span>
-
-                          <textarea
-                            lang="zh"
-                            rows={2}
-                            spellCheck={false}
-                            className="glass-input min-h-[76px] resize-y leading-7"
-                            value={cue.zh}
-                            disabled={isProcessing}
-                            onFocus={() => setFollowPlayback(false)}
-                            onChange={event =>
-                              editCue(cue.id, 'zh', event.target.value)
-                            }
-                            onBlur={reapplyFilter}
-                          />
-                        </label>
-
-                        <label className="glass-label">
-                          <span className="flex items-center justify-between text-xs">
-                            <span className="text-blue-200">ภาษาไทย</span>
-
-                            {cue.th.trim() ? (
-                              <span className="flex items-center gap-1 text-emerald-300">
-                                <CheckCircle2 size={13} />
-                                แปลแล้ว
-                              </span>
-                            ) : (
-                              <span className="text-studio-muted">
-                                ยังไม่มีคำแปล
-                              </span>
-                            )}
-                          </span>
-
-                          <textarea
-                            lang="th"
-                            rows={2}
-                            className="glass-input min-h-[82px] resize-y leading-7"
-                            placeholder="คำแปลภาษาไทย"
-                            value={cue.th}
-                            disabled={isProcessing}
-                            onFocus={() => {
-                              setFollowPlayback(false);
-
-                              if (onlyUntranslated) {
-                                setOnlyUntranslated(false);
-                              }
-                            }}
-                            onChange={event =>
-                              editCue(cue.id, 'th', event.target.value)
-                            }
-                          />
-                        </label>
-
-                        {typeof cue.avgLogprob === 'number' && (
-                          <p className="tabular-time text-[11px] text-slate-500">
-                            Avg logprob {cue.avgLogprob.toFixed(3)}
-                          </p>
-                        )}
-                      </article>
-                    );
-                  })
-                )}
-              </div>
-            </section>
-
-            <section className="glass-panel space-y-4 p-4 sm:p-5">
-              <h2 className="flex items-center gap-2 font-semibold">
-                <Download size={20} className="text-studio-accent" />
-                ส่งออกคำบรรยาย
-              </h2>
-
-              <div className="grid grid-cols-3 gap-2">
-                {DISPLAY_MODES.filter(mode => mode.value !== 'off').map(mode => (
-                  <button
-                    key={mode.value}
-                    type="button"
-                    className="glass-btn px-2 text-sm"
-                    aria-pressed={exportMode === mode.value}
-                    onClick={() => setExportMode(mode.value as ExportMode)}
-                  >
-                    {mode.label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="glass-card space-y-2 p-4">
-                <label className="glass-toggle">
-                  เริ่มเวลาตามคลิปที่ตัด
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    checked={relativeTime}
-                    onChange={event => setRelativeTime(event.target.checked)}
-                  />
-                </label>
-
-                <p className="text-xs leading-6 text-studio-muted">
-                  {relativeTime
-                    ? `หักเวลาเริ่มต้น ${editableTime(transcriptRange?.start ?? 0)} ออกจากคำบรรยาย`
-                    : 'ใช้เวลาเดิมของวิดีโอต้นฉบับ'}
-                </p>
-
-                {relativeTime &&
-                  transcriptRange &&
-                  (Math.abs(range.start - transcriptRange.start) > 0.001 ||
-                    Math.abs(range.end - transcriptRange.end) > 0.001) && (
-                    <p className="text-xs leading-6 text-amber-200">
-                      ช่วงเวลาปัจจุบันต่างจากช่วงที่ถอดเสียง
-                      ไฟล์ SRT จะอ้างอิงช่วงที่ถอดเสียง
-                    </p>
-                  )}
-              </div>
-
-              {exportMode === 'th' &&
-                activeCues.length > translatedCount && (
-                  <p className="flex items-start gap-2 text-xs leading-6 text-amber-200">
-                    <AlertCircle size={16} className="mt-1 shrink-0" />
-                    ยังไม่มีคำแปล {activeCues.length - translatedCount} บรรทัด
-                    ไฟล์ภาษาไทยจะข้ามบรรทัดที่ว่าง
-                  </p>
-                )}
-
-              <div className="grid grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  className="glass-btn"
-                  disabled={!srtContent}
-                  onClick={() => void copySrt()}
-                >
-                  <Copy size={18} />
-                  คัดลอก SRT
-                </button>
-
-                <button
-                  type="button"
-                  className="glass-btn-primary"
-                  disabled={!srtContent}
-                  onClick={() => downloadSrt(exportMode)}
-                >
-                  <Download size={18} />
-                  ดาวน์โหลด
-                </button>
-              </div>
-
-              {srtContent && (
-                <details className="glass-card p-4">
-                  <summary className="cursor-pointer text-sm font-medium text-blue-200">
-                    พรีวิวไฟล์ SRT
-                  </summary>
-
-                  <pre className="glass-scroll mt-4 max-h-72 whitespace-pre-wrap break-words rounded-xl bg-black/25 p-3 font-mono text-xs leading-6 text-slate-300">
-                    {srtContent}
-                  </pre>
-                </details>
-              )}
-
-              <p className="text-xs leading-6 text-studio-muted">
-                ส่งออกเป็น UTF-8 พร้อมเรียงเลขบรรทัดใหม่
-                และข้ามข้อความที่ถูกกรองออก
-              </p>
-            </section>
+              </section>
+            </div>
           </div>
-        </main>
+        </aside>
+      </main>
 
-        <footer className="px-2 pb-3 pt-1 text-center text-xs leading-6 text-slate-500">
-          ZH→TH SubStudio · Local-first workspace
-          <br />
-          คำบรรยายและวิดีโอชั่วคราวจะถูกล้างเมื่อรีโหลดหน้า
-          กรุณาดาวน์โหลดไฟล์ก่อนปิดแอป
-        </footer>
-      </div>
-
-      <SettingsModal
-        isOpen={settingsOpen}
-        settings={settings}
-        onClose={() => setSettingsOpen(false)}
-        onSave={commitSettings}
-      />
+      <footer className="privacy">
+        <ShieldCheck size={15} />
+        <span>ตัดวิดีโอบนอุปกรณ์ · ส่งเสียงไปยัง Groq และข้อความไปยัง OpenRouter</span>
+        <span>ดาวน์โหลดไฟล์ก่อนปิดหรือรีโหลดหน้า</span>
+      </footer>
+      <SettingsModal isOpen={settingsOpen} settings={settings}
+        onClose={() => setSettingsOpen(false)} onSave={commitSettings} />
     </div>
   );
 }
