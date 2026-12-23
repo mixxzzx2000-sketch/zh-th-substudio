@@ -430,12 +430,18 @@ export async function translateSingleBatch(
           }
         : payload;
 
-    const response = await fetch(OPENROUTER_ENDPOINT, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal,
-    });
+    const authHeader = (headers as Record<string, string>)["Authorization"] || "";
+  const isGroq = authHeader.includes("Bearer gsk_");
+  const targetEndpoint = isGroq ? "https://api.groq.com/openai/v1/chat/completions" : OPENROUTER_ENDPOINT;
+  const finalHeaders = isGroq ? { "Content-Type": "application/json", Authorization: authHeader } : headers;
+  const finalBody: Record<string, unknown> = isGroq ? { ...(body as Record<string, unknown>) } : (body as Record<string, unknown>);
+  if (isGroq) { delete finalBody.provider; delete finalBody.transforms; delete finalBody.route; }
+  const response = await fetch(targetEndpoint, {
+    method: 'POST',
+    headers: finalHeaders,
+    body: JSON.stringify(finalBody),
+    signal,
+  });
 
     throwIfAborted(signal);
 
