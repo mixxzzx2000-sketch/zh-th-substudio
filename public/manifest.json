@@ -1,0 +1,21 @@
+{
+  "id": "/",
+  "name": "SubStudio — Chinese to Thai",
+  "short_name": "SubStudio",
+  "description": "ตัดวิดีโอ ถอดเสียงภาษาจีน และแปลคำบรรยายภาษาไทย",
+  "lang": "th",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#06080f",
+  "theme_color": "#06080f",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
