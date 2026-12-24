@@ -1,5 +1,6 @@
 import {
   memo,
+  type CSSProperties,
   type KeyboardEvent,
   type PointerEvent,
   type ReactNode,
@@ -23,6 +24,9 @@ import {
   Layers3,
   Library,
   Loader2,
+  Maximize,
+  Minimize,
+  Pause,
   ShieldCheck,
   SkipBack,
   SkipForward,
@@ -45,6 +49,8 @@ import {
   Search,
   Settings,
   Upload,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import LibraryModal from './components/LibraryModal';
@@ -426,6 +432,8 @@ export default function App() {
   const [duration, setDuration] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [dragging, setDragging] = useState(false);
 
   const [range, setRange] = useState<TrimRange>({
@@ -451,6 +459,7 @@ export default function App() {
   const [processing, setProcessing] = useState<ProcessingProgress>(IDLE);
   const [notice, setNotice] = useState<Notice | null>(null);
 
+  const cinemaPlayerRef = useRef<HTMLElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -467,6 +476,22 @@ export default function App() {
   }>({ id: null, time: -1, savedAt: 0 });
 
   activeLibraryIdRef.current = activeLibraryId;
+
+  useEffect(() => {
+    function handleFullscreenChange() {
+      const doc = document as Document & {
+        webkitFullscreenElement?: Element | null;
+      };
+      setIsFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
+    }
+
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
+    };
+  }, []);
 
   const isProcessing = processing.stage !== 'idle';
   const ready = Boolean(file && videoURL && duration > 0);
@@ -1131,6 +1156,93 @@ export default function App() {
     previewEndRef.current = null;
     video.currentTime = nextTime;
     setCurrentTime(nextTime);
+  }
+
+  function formatPlayerClock(seconds: number): string {
+    if (!Number.isFinite(seconds) || seconds <= 0) return '00:00';
+    const total = Math.floor(seconds);
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor(total / 60) % 60;
+    const secs = total % 60;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return hours > 0
+      ? `${hours}:${pad(minutes)}:${pad(secs)}`
+      : `${pad(minutes)}:${pad(secs)}`;
+  }
+
+  async function togglePlayback() {
+    const video = videoRef.current;
+    if (!video || !ready) return;
+
+    if (video.paused || video.ended) {
+      previewEndRef.current = null;
+      try {
+        await video.play();
+      } catch (error) {
+        if (!(error instanceof DOMException && error.name === 'AbortError')) {
+          notify('error', 'ไม่สามารถเล่นวิดีโอได้ใน Safari');
+        }
+      }
+    } else {
+      video.pause();
+    }
+  }
+
+  function toggleMute() {
+    const video = videoRef.current;
+    if (!video) return;
+    const nextMuted = !video.muted;
+    video.muted = nextMuted;
+    setMuted(nextMuted);
+  }
+
+  async function toggleFullscreen() {
+    const container = cinemaPlayerRef.current as (HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    }) | null;
+    const video = videoRef.current as (HTMLVideoElement & {
+      webkitEnterFullscreen?: () => void;
+    }) | null;
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+
+    if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+      try {
+        if (doc.exitFullscreen) {
+          await doc.exitFullscreen();
+        } else if (doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen();
+        }
+      } catch {
+        // Ignore fullscreen exit error
+      }
+      return;
+    }
+
+    if (container) {
+      try {
+        if (container.requestFullscreen) {
+          await container.requestFullscreen();
+          return;
+        }
+        if (container.webkitRequestFullscreen) {
+          await container.webkitRequestFullscreen();
+          return;
+        }
+      } catch {
+        // Fall through to native WebKit video fullscreen on iOS/iPadOS
+      }
+    }
+
+    if (video?.webkitEnterFullscreen) {
+      try {
+        video.webkitEnterFullscreen();
+      } catch {
+        notify('error', 'ไม่สามารถเปิดโหมดเต็มจอได้');
+      }
+    }
   }
 
   function updateRange(key: keyof TrimRange, value: number) {
@@ -1832,7 +1944,7 @@ export default function App() {
       <div className="studio-view" hidden={libraryOpen}>
       <main className="workspace grid grid-cols-1 lg:grid-cols-12">
         <div className="stage lg:col-span-7">
-          <section className="cinema enter" aria-label="วิดีโอต้นฉบับ"
+          <section ref={cinemaPlayerRef} className="cinema enter" aria-label="วิดีโอต้นฉบับ"
             data-drag={dragging} data-loaded={!!videoURL}
             onDragOver={event => {
               event.preventDefault();
@@ -1860,7 +1972,9 @@ export default function App() {
             <div className="cinema-screen">
               {videoURL ? (
                 <>
-                  <video key={videoURL} ref={videoRef} src={videoURL} playsInline controls preload="metadata"
+                  <video key={videoURL} ref={videoRef} src={videoURL} playsInline muted={muted} preload="metadata"
+                    onClick={() => void togglePlayback()}
+                    onVolumeChange={event => setMuted(event.currentTarget.muted || event.currentTarget.volume === 0)}
                     onLoadedMetadata={handleMetadata} onTimeUpdate={syncPlayback}
                     onSeeked={() => {
                       syncPlayback();
@@ -1885,6 +1999,17 @@ export default function App() {
                       setDuration(0);
                       notify('error', 'Safari ไม่สามารถเล่นไฟล์นี้ได้ กรุณาตรวจสอบรูปแบบวิดีโอและตัวเข้ารหัส');
                     }} />
+                  {!playing && (
+                    <button
+                      type="button"
+                      className="cinema-play-overlay"
+                      aria-label="เล่นวิดีโอ"
+                      disabled={!ready}
+                      onClick={() => void togglePlayback()}
+                    >
+                      <Play size={30} fill="currentColor" aria-hidden="true" />
+                    </button>
+                  )}
                   {currentCue && displayMode !== 'off' && (
                     <div className="cinema-captions" key={currentCue.id}>
                       {(displayMode === 'both' || displayMode === 'zh') && currentCue.zh &&
@@ -1906,12 +2031,58 @@ export default function App() {
               )}
             </div>
 
-            <div className="cinema-actions">
-              <button type="button" className="glass-btn file-switch" disabled={isProcessing}
-                onClick={() => fileRef.current?.click()}>
-                <FolderOpen size={17} />{file ? 'เปลี่ยนไฟล์' : 'เลือกไฟล์'}
-              </button>
-            </div>
+            {videoURL && (
+              <div className="player-controls" role="group" aria-label="ควบคุมการเล่นวิดีโอ">
+                <button
+                  type="button"
+                  className="player-btn player-btn-play"
+                  aria-label={playing ? 'หยุดชั่วคราว' : 'เล่นวิดีโอ'}
+                  disabled={!ready}
+                  onClick={() => void togglePlayback()}
+                >
+                  {playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}
+                </button>
+                <input
+                  type="range"
+                  className="player-scrubber"
+                  aria-label="ตำแหน่งเวลาวิดีโอ"
+                  min={0}
+                  max={duration || 0}
+                  step={0.05}
+                  value={Math.min(currentTime, duration || 0)}
+                  disabled={!ready}
+                  style={{
+                    '--scrub-progress': `${duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0}%`,
+                  } as CSSProperties}
+                  onChange={event => seekTo(Number(event.target.value))}
+                  onPointerUp={() => persistPlaybackPosition(true)}
+                  onTouchEnd={() => persistPlaybackPosition(true)}
+                />
+                <span className="player-time">
+                  <span>{formatPlayerClock(currentTime)}</span> / {formatPlayerClock(duration)}
+                </span>
+                <button
+                  type="button"
+                  className="player-btn"
+                  aria-label={muted ? 'เปิดเสียง' : 'ปิดเสียง'}
+                  title={muted ? 'เปิดเสียง' : 'ปิดเสียง'}
+                  disabled={!ready}
+                  onClick={toggleMute}
+                >
+                  {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
+                </button>
+                <button
+                  type="button"
+                  className="player-btn"
+                  aria-label={isFullscreen ? 'ออกจากเต็มจอ' : 'เต็มจอ'}
+                  title={isFullscreen ? 'ออกจากเต็มจอ' : 'เต็มจอ'}
+                  disabled={!ready}
+                  onClick={() => void toggleFullscreen()}
+                >
+                  {isFullscreen ? <Minimize size={18} /> : <Maximize size={18} />}
+                </button>
+              </div>
+            )}
           </section>
 
           <section className="cinema-bar glass-panel enter" aria-label="ข้อมูลไฟล์และภาษาคำบรรยาย">
@@ -1924,27 +2095,33 @@ export default function App() {
                     <small>{formatFileSize(file.size)} · {formatDisplayTime(duration)}</small>
                   </div>
                 </div>
-                <button type="button" className="glass-btn save-library-btn"
-                  data-saved={Boolean(activeLibraryId)}
-                  disabled={isProcessing || savingLibrary}
-                  onClick={() => void handleSaveToLibrary()}>
-                  {savingLibrary ? (
-                    <>
-                      <Loader2 size={16} className="spin" />
-                      กำลังบันทึก...
-                    </>
-                  ) : activeLibraryId ? (
-                    <>
-                      <BookmarkCheck size={17} />
-                      อัปเดตในคลัง
-                    </>
-                  ) : (
-                    <>
-                      <BookmarkPlus size={17} />
-                      บันทึกลงคลัง
-                    </>
-                  )}
-                </button>
+                <div className="cinema-bar-actions">
+                  <button type="button" className="glass-btn save-library-btn"
+                    data-saved={Boolean(activeLibraryId)}
+                    disabled={isProcessing || savingLibrary}
+                    onClick={() => void handleSaveToLibrary()}>
+                    {savingLibrary ? (
+                      <>
+                        <Loader2 size={16} className="spin" />
+                        กำลังบันทึก...
+                      </>
+                    ) : activeLibraryId ? (
+                      <>
+                        <BookmarkCheck size={17} />
+                        อัปเดตในคลัง
+                      </>
+                    ) : (
+                      <>
+                        <BookmarkPlus size={17} />
+                        บันทึกลงคลัง
+                      </>
+                    )}
+                  </button>
+                  <button type="button" className="glass-btn file-switch" disabled={isProcessing}
+                    onClick={() => fileRef.current?.click()}>
+                    <FolderOpen size={17} />เปลี่ยนไฟล์
+                  </button>
+                </div>
               </div>
             )}
             <div className="cinema-bar-lang">
