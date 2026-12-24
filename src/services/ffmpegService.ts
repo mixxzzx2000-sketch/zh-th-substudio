@@ -410,6 +410,7 @@ export async function extractAudioChunks(
   }
 
   // Prefer streaming range demuxing for MP4/M4V/MOV (supports 5 GB+ 64-bit co64 files with low RAM).
+  report(onProgress, 'extracting-audio', 1, 'กำลังอ่านหัวไฟล์ MP4...');
   const isMp4 = await isMp4ContainerFile(file, signal);
   if (isMp4) {
     try {

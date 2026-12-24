@@ -2069,7 +2069,7 @@ export default function App() {
     setPendingDraft(null);
     videoRef.current?.pause();
 
-    void runJob('extracting-audio', 'กำลังเตรียมแยกเสียง', async (signal, report) => {
+    void runJob('extracting-audio', 'กำลังอ่านหัวไฟล์ MP4...', async (signal, report) => {
       const chunks = await extractAudioChunks(source, selection, report, signal);
 
       if (signal.aborted) return;

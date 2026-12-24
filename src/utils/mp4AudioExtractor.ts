@@ -2,12 +2,16 @@ import type { AudioChunk } from '../services/ffmpegService';
 import type { ProcessingProgress, TrimRange } from '../types';
 
 const TARGET_SAMPLE_RATE = 16000;
-const WAV_CHUNK_MAX_SECONDS = 600; // 10 min @ 16 kHz mono 16-bit PCM ≈ 18.31 MB (< 24 MB Groq limit)
-const DECODE_WINDOW_SECONDS_STEREO = 45;
-const DECODE_WINDOW_SECONDS_MULTICHANNEL = 30;
-const MAX_MOOV_BYTES = 128 * 1024 * 1024;
-const MAX_COALESCE_GAP_BYTES = 16 * 1024;
-const MAX_COALESCE_READ_BYTES = 4 * 1024 * 1024;
+const WAV_CHUNK_MAX_SECONDS = 600; // 10 min @ 16 kHz mono 16-bit PCM ≈ 19.2 MB (< 24 MB Groq limit)
+const DECODE_WINDOW_SECONDS_STEREO = 12; // ~4.6 MB Float32 AudioBuffer @ 48 kHz stereo (< 6 MB)
+const DECODE_WINDOW_SECONDS_MULTICHANNEL = 10; // Keep Safari WebKit AudioBuffer small
+const MOOV_FULL_READ_LIMIT = 8 * 1024 * 1024; // Read moov in one slice up to 8 MB; stream-walk if larger
+const MAX_AUDIO_TRAK_BYTES = 32 * 1024 * 1024; // Safety cap for a single audio trak
+const MAX_COALESCE_GAP_BYTES = 4 * 1024; // Strictly coalesce adjacent audio chunks <= 4 KB apart
+const MAX_COALESCE_READ_BYTES = 1024 * 1024; // Cap each file.slice() read to 1 MB
+const SLICE_YIELD_INTERVAL = 16; // Yield to Safari event loop every 16 slices
+const MAX_TOP_LEVEL_BOXES = 4096;
+const MAX_MOOF_SCAN_LIMIT = 64;
 const TWO_POW_32 = 4294967296;
 
 const ADTS_SAMPLE_RATES = [
@@ -17,7 +21,9 @@ const ADTS_SAMPLE_RATES = [
 
 const KNOWN_TOP_LEVEL_BOXES = new Set([
   'ftyp',
+  'styp',
   'moov',
+  'moof',
   'mdat',
   'free',
   'skip',
@@ -26,6 +32,9 @@ const KNOWN_TOP_LEVEL_BOXES = new Set([
   'uuid',
   'meta',
   'pdin',
+  'sidx',
+  'mfra',
+  'emsg',
 ]);
 
 export class Mp4ExtractionUnsupportedError extends Error {
@@ -38,16 +47,6 @@ export class Mp4ExtractionUnsupportedError extends Error {
 type ProgressCallback = (p: ProcessingProgress) => void;
 
 type AudioCodecKind = 'aac' | 'mp3' | 'pcm_s16le' | 'pcm_s16be';
-
-interface SttsEntry {
-  count: number;
-  delta: number;
-}
-
-interface StscEntry {
-  firstChunk: number; // 1-based
-  samplesPerChunk: number;
-}
 
 interface AudioCodecConfig {
   kind: AudioCodecKind;
@@ -63,6 +62,7 @@ interface AudioCodecConfig {
 interface ParsedAudioTrack {
   timescale: number;
   totalSamples: number;
+  totalChunks: number;
   totalDurationTicks: number;
   /**
    * presentationSec = mediaSec + presentationShiftSec
@@ -70,10 +70,16 @@ interface ParsedAudioTrack {
    */
   presentationShiftSec: number;
   codec: AudioCodecConfig;
-  stts: SttsEntry[];
-  stsc: StscEntry[];
+  sttsCounts: Uint32Array;
+  sttsDeltas: Uint32Array;
+  stscFirstChunks: Uint32Array;
+  stscSamplesPerChunk: Uint32Array;
   fixedSampleSize: number;
+  /** Only samples covering the selected [range.start, range.end] are stored. */
+  sampleSizeBase: number;
   sampleSizes: Uint32Array | null;
+  /** Only 64-bit chunk offsets covering the selected [range.start, range.end] are stored. */
+  chunkOffsetBase: number;
   chunkOffsets: Float64Array;
 }
 
@@ -84,15 +90,35 @@ interface BoxSlice {
   end: number;
 }
 
-interface SampleByteSpan {
-  fileOffset: number;
-  size: number;
+interface WindowChunkPlan {
+  count: number;
+  fileStarts: Float64Array;
+  byteLengths: Uint32Array;
+  sampleStarts: Uint32Array;
+  sampleEnds: Uint32Array;
+  totalOutputBytes: number;
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw new DOMException('ยกเลิกการแยกเสียงแล้ว', 'AbortError');
   }
+}
+
+/**
+ * Yields control back to the browser event loop so Safari iPadOS stays
+ * responsive (no watchdog freeze) and GC can reclaim released buffers.
+ */
+function yieldToMain(signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    setTimeout(() => {
+      if (signal?.aborted) {
+        reject(new DOMException('ยกเลิกการแยกเสียงแล้ว', 'AbortError'));
+      } else {
+        resolve();
+      }
+    }, 0);
+  });
 }
 
 function reportProgress(
@@ -170,17 +196,83 @@ export async function isMp4ContainerFile(
 }
 
 /**
- * Walks top-level boxes using 16-byte header reads, skipping mdat completely,
- * until the moov box is located (works whether moov is at start or end of a 5GB+ file).
+ * Walks child box headers inside a file range [start, end) using only
+ * 16-byte file.slice() reads (never reads box payloads).
  */
-async function readMoovBox(
+async function listFileChildBoxes(
+  file: File,
+  start: number,
+  end: number,
+  maxBoxes: number,
+  signal?: AbortSignal,
+): Promise<BoxSlice[]> {
+  const boxes: BoxSlice[] = [];
+  let pos = start;
+  let count = 0;
+
+  while (pos + 8 <= end && count < maxBoxes) {
+    throwIfAborted(signal);
+    count += 1;
+
+    const headerLen = Math.min(16, end - pos);
+    const header = await readFileSlice(file, pos, headerLen, signal);
+    if (header.byteLength < 8) break;
+
+    const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
+    const size32 = view.getUint32(0, false);
+    const type = readFourCC(header, 4);
+
+    let boxSize: number;
+    let headerSize: number;
+
+    if (size32 === 1) {
+      if (header.byteLength < 16) break;
+      boxSize = readUint64(view, 8);
+      headerSize = 16;
+    } else if (size32 === 0) {
+      boxSize = end - pos;
+      headerSize = 8;
+    } else {
+      boxSize = size32;
+      headerSize = 8;
+    }
+
+    if (!Number.isFinite(boxSize) || boxSize < headerSize) break;
+    const boxEnd = Math.min(end, pos + boxSize);
+    boxes.push({
+      type,
+      start: pos,
+      bodyStart: pos + headerSize,
+      end: boxEnd,
+    });
+
+    const nextPos = pos + boxSize;
+    if (nextPos <= pos) break;
+    pos = nextPos;
+
+    if (count % 32 === 0) {
+      await yieldToMain(signal);
+    }
+  }
+
+  return boxes;
+}
+
+/**
+ * Walks top-level boxes using 16-byte header reads, skipping mdat completely,
+ * until the moov box is located (works whether moov is at start or end of a 5GB+ file)
+ * and safely detects fragmented MP4 (moof/mdat) without loading media payloads.
+ */
+async function locateMoovBox(
   file: File,
   signal?: AbortSignal,
-): Promise<Uint8Array> {
+): Promise<{ bodyStart: number; payloadSize: number; sawMoof: boolean }> {
   let offset = 0;
   let iterations = 0;
+  let sawMoof = false;
+  let moofCount = 0;
 
-  while (offset + 8 <= file.size && iterations < 4096) {
+  while (offset + 8 <= file.size && iterations < MAX_TOP_LEVEL_BOXES) {
     throwIfAborted(signal);
     iterations += 1;
 
@@ -218,15 +310,36 @@ async function readMoovBox(
       if (payloadSize <= 0) {
         throw new Mp4ExtractionUnsupportedError('กล่อง moov ของไฟล์ว่างเปล่า');
       }
-      if (payloadSize > MAX_MOOV_BYTES) {
-        throw new Mp4ExtractionUnsupportedError('ข้อมูลเมตาดาต้า (moov) มีขนาดใหญ่ผิดปกติ');
+      return {
+        bodyStart: offset + boxHeaderSize,
+        payloadSize,
+        sawMoof,
+      };
+    }
+
+    if (type === 'moof') {
+      sawMoof = true;
+      moofCount += 1;
+      if (moofCount >= MAX_MOOF_SCAN_LIMIT) {
+        throw new Mp4ExtractionUnsupportedError(
+          'ไฟล์นี้เป็น Fragmented MP4 (โครงสร้าง moof/mdat แบบแบ่งท่อน) ซึ่งยังไม่รองรับการดึงเสียงแบบสตรีม',
+        );
       }
-      return readFileSlice(file, offset + boxHeaderSize, payloadSize, signal);
     }
 
     const nextOffset = offset + boxSize;
     if (nextOffset <= offset) break;
     offset = nextOffset;
+
+    if (iterations % 32 === 0) {
+      await yieldToMain(signal);
+    }
+  }
+
+  if (sawMoof) {
+    throw new Mp4ExtractionUnsupportedError(
+      'ไฟล์นี้เป็น Fragmented MP4 (โครงสร้าง moof/mdat แบบแบ่งท่อน) ซึ่งยังไม่รองรับการดึงเสียงแบบสตรีม',
+    );
   }
 
   throw new Mp4ExtractionUnsupportedError('ไม่พบกล่อง moov ในไฟล์วิดีโอนี้');
@@ -318,7 +431,7 @@ function parseEsdsBox(
   end: number,
 ): { objectTypeIndication: number; asc: Uint8Array | null } {
   // FullBox: 4 bytes version + flags
-  let pos = bodyStart + 4;
+  const pos = bodyStart + 4;
   let objectTypeIndication = 0;
   let asc: Uint8Array | null = null;
 
@@ -483,8 +596,6 @@ function parseStsdAudioConfig(
   }
 
   const codecTag = entry.type;
-  // AudioSampleEntry starts at entry.bodyStart:
-  // 6 reserved + 2 data_reference_index = 8 bytes -> sound fields start at +8
   const soundStart = entry.bodyStart + 8;
   if (soundStart + 20 > entry.end) {
     throw new Mp4ExtractionUnsupportedError(`โครงสร้างโคเดกเสียง ${codecTag} ไม่สมบูรณ์`);
@@ -529,7 +640,6 @@ function parseStsdAudioConfig(
         esdsBox.end,
       );
 
-      // MP3 stored inside mp4a (ISO 11172-3 / 13818-3)
       if (objectTypeIndication === 0x69 || objectTypeIndication === 0x6b) {
         return {
           kind: 'mp3',
@@ -542,7 +652,6 @@ function parseStsdAudioConfig(
         };
       }
 
-      // AAC (MPEG-4 Audio = 0x40, MPEG-2 AAC = 0x66/0x67/0x68, or unspecified with ASC)
       if (
         objectTypeIndication === 0 ||
         objectTypeIndication === 0x40 ||
@@ -569,7 +678,6 @@ function parseStsdAudioConfig(
       }
     }
 
-    // Fallback AAC-LC config derived from stsd header
     return {
       kind: 'aac',
       codecTag,
@@ -622,25 +730,25 @@ function parseStsdAudioConfig(
   );
 }
 
-function parseMvhdTimescale(data: Uint8Array, moovEnd: number): number {
-  const mvhd = findBox(data, 0, moovEnd, 'mvhd');
-  if (!mvhd || mvhd.bodyStart + 20 > mvhd.end) return 1000;
+function parseMvhdTimescaleFromPayload(data: Uint8Array, bodyStart: number, end: number): number {
+  if (bodyStart + 20 > end) return 1000;
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const version = data[mvhd.bodyStart];
+  const version = data[bodyStart];
   if (version === 1) {
-    if (mvhd.bodyStart + 24 > mvhd.end) return 1000;
-    return view.getUint32(mvhd.bodyStart + 20, false) || 1000;
+    if (bodyStart + 24 > end) return 1000;
+    return view.getUint32(bodyStart + 20, false) || 1000;
   }
-  return view.getUint32(mvhd.bodyStart + 12, false) || 1000;
+  return view.getUint32(bodyStart + 12, false) || 1000;
 }
 
 function parseElstPresentationShift(
   data: Uint8Array,
-  trak: BoxSlice,
+  trakBodyStart: number,
+  trakEnd: number,
   movieTimescale: number,
   mediaTimescale: number,
 ): number {
-  const edts = findBox(data, trak.bodyStart, trak.end, 'edts');
+  const edts = findBox(data, trakBodyStart, trakEnd, 'edts');
   if (!edts) return 0;
   const elst = findBox(data, edts.bodyStart, edts.end, 'elst');
   if (!elst || elst.bodyStart + 8 > elst.end) return 0;
@@ -676,161 +784,574 @@ function parseElstPresentationShift(
   return 0;
 }
 
-function parseAudioTrackFromMoov(moovData: Uint8Array): ParsedAudioTrack {
-  const moovEnd = moovData.byteLength;
-  const view = new DataView(moovData.buffer, moovData.byteOffset, moovData.byteLength);
-  const movieTimescale = parseMvhdTimescale(moovData, moovEnd);
-  const topChildren = iterateChildBoxes(moovData, 0, moovEnd);
+function findSampleIndexAtMediaTickRaw(
+  sttsCounts: Uint32Array,
+  sttsDeltas: Uint32Array,
+  totalSamples: number,
+  targetTick: number,
+): number {
+  if (targetTick <= 0) return 0;
 
-  let lastUnsupportedReason: string | null = null;
-  let bestTrack: { track: ParsedAudioTrack; enabled: boolean } | null = null;
+  let sampleCursor = 0;
+  let tickCursor = 0;
 
-  for (const box of topChildren) {
-    if (box.type !== 'trak') continue;
-
-    const mdia = findBox(moovData, box.bodyStart, box.end, 'mdia');
-    if (!mdia) continue;
-
-    const hdlr = findBox(moovData, mdia.bodyStart, mdia.end, 'hdlr');
-    if (!hdlr || hdlr.bodyStart + 12 > hdlr.end) continue;
-    const handlerType = readFourCC(moovData, hdlr.bodyStart + 8);
-    if (handlerType !== 'soun') continue;
-
-    let enabled = true;
-    const tkhd = findBox(moovData, box.bodyStart, box.end, 'tkhd');
-    if (tkhd && tkhd.bodyStart + 4 <= tkhd.end) {
-      const tkhdFlags =
-        (moovData[tkhd.bodyStart + 1] << 16) |
-        (moovData[tkhd.bodyStart + 2] << 8) |
-        moovData[tkhd.bodyStart + 3];
-      enabled = (tkhdFlags & 1) !== 0;
+  for (let i = 0; i < sttsCounts.length; i++) {
+    const count = sttsCounts[i];
+    const delta = sttsDeltas[i];
+    const runTicks = count * delta;
+    if (tickCursor + runTicks > targetTick) {
+      if (delta <= 0) return Math.min(sampleCursor, totalSamples);
+      const offsetInRun = Math.floor((targetTick - tickCursor) / delta);
+      return Math.min(sampleCursor + offsetInRun, totalSamples);
     }
+    sampleCursor += count;
+    tickCursor += runTicks;
+  }
 
-    const mdhd = findBox(moovData, mdia.bodyStart, mdia.end, 'mdhd');
-    if (!mdhd || mdhd.bodyStart + 20 > mdhd.end) continue;
-    const mdhdVersion = moovData[mdhd.bodyStart];
-    const timescale =
-      mdhdVersion === 1
-        ? view.getUint32(mdhd.bodyStart + 20, false)
-        : view.getUint32(mdhd.bodyStart + 12, false);
-    if (!timescale) continue;
+  return totalSamples;
+}
 
-    const minf = findBox(moovData, mdia.bodyStart, mdia.end, 'minf');
-    if (!minf) continue;
-    const stbl = findBox(moovData, minf.bodyStart, minf.end, 'stbl');
-    if (!stbl) continue;
+function findSampleIndexAtMediaTick(
+  track: ParsedAudioTrack,
+  targetTick: number,
+): number {
+  return findSampleIndexAtMediaTickRaw(
+    track.sttsCounts,
+    track.sttsDeltas,
+    track.totalSamples,
+    targetTick,
+  );
+}
 
-    const stsd = findBox(moovData, stbl.bodyStart, stbl.end, 'stsd');
-    const sttsBox = findBox(moovData, stbl.bodyStart, stbl.end, 'stts');
-    const stscBox = findBox(moovData, stbl.bodyStart, stbl.end, 'stsc');
-    const stszBox = findBox(moovData, stbl.bodyStart, stbl.end, 'stsz');
-    const stcoBox = findBox(moovData, stbl.bodyStart, stbl.end, 'stco');
-    const co64Box = findBox(moovData, stbl.bodyStart, stbl.end, 'co64');
+function getSampleStartTick(
+  track: ParsedAudioTrack,
+  sampleIndex: number,
+): number {
+  if (sampleIndex <= 0) return 0;
 
-    if (!stsd || !sttsBox || !stscBox || !stszBox || (!stcoBox && !co64Box)) {
-      lastUnsupportedReason = 'ไม่พบตารางเสียง (stsd/stts/stsc/stsz/stco) ในไฟล์';
+  let remaining = Math.min(sampleIndex, track.totalSamples);
+  let tickCursor = 0;
+
+  for (let i = 0; i < track.sttsCounts.length; i++) {
+    const count = track.sttsCounts[i];
+    const delta = track.sttsDeltas[i];
+    if (remaining <= count) {
+      return tickCursor + remaining * delta;
+    }
+    remaining -= count;
+    tickCursor += count * delta;
+  }
+
+  return tickCursor;
+}
+
+/**
+ * Finds the exact MP4 chunk index span covering samples [fromSample, toSample)
+ * so we only allocate TypedArrays for the selected trim range instead of all 40+ min.
+ */
+function locateChunkSpanForSampleRange(
+  stscFirstChunks: Uint32Array,
+  stscSamplesPerChunk: Uint32Array,
+  totalChunks: number,
+  totalSamples: number,
+  fromSample: number,
+  toSample: number,
+): {
+  firstChunkIdx: number;
+  lastChunkIdxExclusive: number;
+  firstChunkFirstSample: number;
+} {
+  const startIdx = Math.max(0, fromSample);
+  const endIdx = Math.min(totalSamples, toSample);
+  if (endIdx <= startIdx || totalChunks === 0 || stscFirstChunks.length === 0) {
+    return {
+      firstChunkIdx: 0,
+      lastChunkIdxExclusive: 0,
+      firstChunkFirstSample: startIdx,
+    };
+  }
+
+  let sampleCursor = 0;
+  let foundFirst = false;
+  let firstChunkIdx = 0;
+  let firstChunkFirstSample = startIdx;
+  let lastChunkIdxExclusive = 0;
+
+  const stscLen = stscFirstChunks.length;
+  for (let entryIdx = 0; entryIdx < stscLen; entryIdx++) {
+    const chunkStart = Math.max(0, stscFirstChunks[entryIdx] - 1);
+    const nextFirstChunk =
+      entryIdx + 1 < stscLen ? stscFirstChunks[entryIdx + 1] - 1 : totalChunks;
+    const chunkEnd = Math.min(totalChunks, nextFirstChunk);
+    const spc = stscSamplesPerChunk[entryIdx];
+    const runChunks = Math.max(0, chunkEnd - chunkStart);
+    const runSamples = runChunks * spc;
+
+    if (spc <= 0 || runSamples === 0) continue;
+
+    if (sampleCursor + runSamples <= startIdx) {
+      sampleCursor += runSamples;
       continue;
     }
 
-    let codec: AudioCodecConfig;
-    try {
-      codec = parseStsdAudioConfig(moovData, stsd);
-    } catch (error) {
-      lastUnsupportedReason =
-        error instanceof Error ? error.message : 'ไม่รองรับโคเดกเสียงในแทร็กนี้';
-      continue;
+    if (sampleCursor >= endIdx) break;
+
+    if (!foundFirst) {
+      const offsetInRun = Math.max(0, startIdx - sampleCursor);
+      const chunkOffsetInRun = Math.floor(offsetInRun / spc);
+      firstChunkIdx = chunkStart + chunkOffsetInRun;
+      firstChunkFirstSample = sampleCursor + chunkOffsetInRun * spc;
+      foundFirst = true;
     }
 
-    // Parse stts
-    const sttsCount = view.getUint32(sttsBox.bodyStart + 4, false);
-    const stts: SttsEntry[] = [];
-    let totalDurationTicks = 0;
-    for (let i = 0; i < sttsCount; i++) {
-      const entryPos = sttsBox.bodyStart + 8 + i * 8;
-      if (entryPos + 8 > sttsBox.end) break;
-      const count = view.getUint32(entryPos, false);
-      const delta = view.getUint32(entryPos + 4, false);
-      if (count > 0) {
-        stts.push({ count, delta });
-        totalDurationTicks += count * delta;
-      }
-    }
+    const lastSampleInRun = Math.min(endIdx, sampleCursor + runSamples);
+    const endOffsetInRun = Math.max(0, lastSampleInRun - 1 - sampleCursor);
+    const endChunkInRun = Math.min(
+      chunkEnd - 1,
+      chunkStart + Math.floor(endOffsetInRun / spc),
+    );
+    lastChunkIdxExclusive = Math.max(lastChunkIdxExclusive, endChunkInRun + 1);
 
-    // Parse stsc
-    const stscCount = view.getUint32(stscBox.bodyStart + 4, false);
-    const stsc: StscEntry[] = [];
-    for (let i = 0; i < stscCount; i++) {
-      const entryPos = stscBox.bodyStart + 8 + i * 12;
-      if (entryPos + 12 > stscBox.end) break;
-      const firstChunk = view.getUint32(entryPos, false);
-      const samplesPerChunk = view.getUint32(entryPos + 4, false);
-      stsc.push({ firstChunk, samplesPerChunk });
-    }
+    sampleCursor += runSamples;
+  }
 
-    // Parse stsz
-    const fixedSampleSize = view.getUint32(stszBox.bodyStart + 4, false);
-    const totalSamples = view.getUint32(stszBox.bodyStart + 8, false);
-    let sampleSizes: Uint32Array | null = null;
-    if (fixedSampleSize === 0 && totalSamples > 0) {
-      const available = Math.floor((stszBox.end - (stszBox.bodyStart + 12)) / 4);
-      const count = Math.min(totalSamples, available);
-      sampleSizes = new Uint32Array(count);
-      for (let i = 0; i < count; i++) {
-        sampleSizes[i] = view.getUint32(stszBox.bodyStart + 12 + i * 4, false);
-      }
-    }
+  if (!foundFirst) {
+    return {
+      firstChunkIdx: 0,
+      lastChunkIdxExclusive: 0,
+      firstChunkFirstSample: startIdx,
+    };
+  }
 
-    // Parse stco (32-bit) or co64 (64-bit) into Float64Array (exact up to 9 PB!)
-    let chunkOffsets: Float64Array;
-    if (co64Box) {
-      const count = view.getUint32(co64Box.bodyStart + 4, false);
-      const available = Math.floor((co64Box.end - (co64Box.bodyStart + 8)) / 8);
-      const safeCount = Math.min(count, available);
-      chunkOffsets = new Float64Array(safeCount);
-      for (let i = 0; i < safeCount; i++) {
-        chunkOffsets[i] = readUint64(view, co64Box.bodyStart + 8 + i * 8);
-      }
-    } else if (stcoBox) {
-      const count = view.getUint32(stcoBox.bodyStart + 4, false);
-      const available = Math.floor((stcoBox.end - (stcoBox.bodyStart + 8)) / 4);
-      const safeCount = Math.min(count, available);
-      chunkOffsets = new Float64Array(safeCount);
-      for (let i = 0; i < safeCount; i++) {
-        chunkOffsets[i] = view.getUint32(stcoBox.bodyStart + 8 + i * 4, false);
-      }
-    } else {
-      continue;
-    }
+  return {
+    firstChunkIdx,
+    lastChunkIdxExclusive: Math.min(totalChunks, lastChunkIdxExclusive),
+    firstChunkFirstSample,
+  };
+}
 
-    if (totalSamples === 0 || chunkOffsets.length === 0 || stsc.length === 0 || stts.length === 0) {
-      lastUnsupportedReason = 'ไฟล์ MP4 นี้อาจเป็นแบบ Fragmented MP4 (ไม่มีตารางตำแหน่งเสียงแบบมาตรฐาน)';
-      continue;
-    }
+/**
+ * Parses one audio `trak` box into compact range-sliced TypedArrays (zero per-frame JS objects).
+ */
+async function parseAudioTrakBox(
+  data: Uint8Array,
+  trakBodyStart: number,
+  trakEnd: number,
+  movieTimescale: number,
+  range: TrimRange,
+  isFragmented: boolean,
+  signal?: AbortSignal,
+): Promise<{ track: ParsedAudioTrack; enabled: boolean } | { unsupportedReason: string } | null> {
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
 
-    const presentationShiftSec = parseElstPresentationShift(
-      moovData,
-      box,
-      movieTimescale,
-      timescale,
+  const mdia = findBox(data, trakBodyStart, trakEnd, 'mdia');
+  if (!mdia) return null;
+
+  const hdlr = findBox(data, mdia.bodyStart, mdia.end, 'hdlr');
+  if (!hdlr || hdlr.bodyStart + 12 > hdlr.end) return null;
+  const handlerType = readFourCC(data, hdlr.bodyStart + 8);
+  if (handlerType !== 'soun') return null;
+
+  let enabled = true;
+  const tkhd = findBox(data, trakBodyStart, trakEnd, 'tkhd');
+  if (tkhd && tkhd.bodyStart + 4 <= tkhd.end) {
+    const tkhdFlags =
+      (data[tkhd.bodyStart + 1] << 16) |
+      (data[tkhd.bodyStart + 2] << 8) |
+      data[tkhd.bodyStart + 3];
+    enabled = (tkhdFlags & 1) !== 0;
+  }
+
+  const mdhd = findBox(data, mdia.bodyStart, mdia.end, 'mdhd');
+  if (!mdhd || mdhd.bodyStart + 20 > mdhd.end) return null;
+  const mdhdVersion = data[mdhd.bodyStart];
+  const timescale =
+    mdhdVersion === 1
+      ? view.getUint32(mdhd.bodyStart + 20, false)
+      : view.getUint32(mdhd.bodyStart + 12, false);
+  if (!timescale) return null;
+
+  const minf = findBox(data, mdia.bodyStart, mdia.end, 'minf');
+  if (!minf) return null;
+  const stbl = findBox(data, minf.bodyStart, minf.end, 'stbl');
+  if (!stbl) return null;
+
+  const stsd = findBox(data, stbl.bodyStart, stbl.end, 'stsd');
+  const sttsBox = findBox(data, stbl.bodyStart, stbl.end, 'stts');
+  const stscBox = findBox(data, stbl.bodyStart, stbl.end, 'stsc');
+  const stszBox = findBox(data, stbl.bodyStart, stbl.end, 'stsz');
+  const stcoBox = findBox(data, stbl.bodyStart, stbl.end, 'stco');
+  const co64Box = findBox(data, stbl.bodyStart, stbl.end, 'co64');
+
+  if (!stsd || !sttsBox || !stscBox || !stszBox || (!stcoBox && !co64Box)) {
+    return {
+      unsupportedReason: isFragmented
+        ? 'ไฟล์นี้เป็น Fragmented MP4 (โครงสร้าง moof/mdat แบบแบ่งท่อน) ซึ่งยังไม่รองรับการดึงเสียงแบบสตรีม'
+        : 'ไม่พบตารางเสียง (stsd/stts/stsc/stsz/stco) ในไฟล์',
+    };
+  }
+
+  let codec: AudioCodecConfig;
+  try {
+    codec = parseStsdAudioConfig(data, stsd);
+  } catch (error) {
+    return {
+      unsupportedReason:
+        error instanceof Error ? error.message : 'ไม่รองรับโคเดกเสียงในแทร็กนี้',
+    };
+  }
+
+  if (
+    sttsBox.bodyStart + 8 > sttsBox.end ||
+    stscBox.bodyStart + 8 > stscBox.end ||
+    stszBox.bodyStart + 12 > stszBox.end ||
+    (co64Box && co64Box.bodyStart + 8 > co64Box.end) ||
+    (!co64Box && stcoBox && stcoBox.bodyStart + 8 > stcoBox.end)
+  ) {
+    return {
+      unsupportedReason: 'ตารางข้อมูลเสียงในไฟล์ MP4 ไม่สมบูรณ์',
+    };
+  }
+
+  // Parse stts into TypedArrays (zero JS objects)
+  const rawSttsCount = view.getUint32(sttsBox.bodyStart + 4, false);
+  const availStts = Math.floor((sttsBox.end - (sttsBox.bodyStart + 8)) / 8);
+  const safeSttsCount = Math.min(rawSttsCount, Math.max(0, availStts));
+  const sttsCounts = new Uint32Array(safeSttsCount);
+  const sttsDeltas = new Uint32Array(safeSttsCount);
+  let sttsLen = 0;
+  let totalDurationTicks = 0;
+  for (let i = 0; i < safeSttsCount; i++) {
+    const entryPos = sttsBox.bodyStart + 8 + i * 8;
+    const count = view.getUint32(entryPos, false);
+    const delta = view.getUint32(entryPos + 4, false);
+    if (count > 0) {
+      sttsCounts[sttsLen] = count;
+      sttsDeltas[sttsLen] = delta;
+      sttsLen += 1;
+      totalDurationTicks += count * delta;
+    }
+    if (i > 0 && (i & 65535) === 0) {
+      await yieldToMain(signal);
+    }
+  }
+  const finalSttsCounts =
+    sttsLen === safeSttsCount ? sttsCounts : sttsCounts.subarray(0, sttsLen);
+  const finalSttsDeltas =
+    sttsLen === safeSttsCount ? sttsDeltas : sttsDeltas.subarray(0, sttsLen);
+
+  // Parse stsc into TypedArrays (zero JS objects)
+  const rawStscCount = view.getUint32(stscBox.bodyStart + 4, false);
+  const availStsc = Math.floor((stscBox.end - (stscBox.bodyStart + 8)) / 12);
+  const safeStscCount = Math.min(rawStscCount, Math.max(0, availStsc));
+  const stscFirstChunks = new Uint32Array(safeStscCount);
+  const stscSamplesPerChunk = new Uint32Array(safeStscCount);
+  for (let i = 0; i < safeStscCount; i++) {
+    const entryPos = stscBox.bodyStart + 8 + i * 12;
+    stscFirstChunks[i] = view.getUint32(entryPos, false);
+    stscSamplesPerChunk[i] = view.getUint32(entryPos + 4, false);
+    if (i > 0 && (i & 65535) === 0) {
+      await yieldToMain(signal);
+    }
+  }
+
+  // Determine totalSamples and totalChunks without copying unused entries
+  const fixedSampleSize = view.getUint32(stszBox.bodyStart + 4, false);
+  const rawTotalSamples = view.getUint32(stszBox.bodyStart + 8, false);
+  const availStsz =
+    fixedSampleSize === 0
+      ? Math.max(0, Math.floor((stszBox.end - (stszBox.bodyStart + 12)) / 4))
+      : rawTotalSamples;
+  const totalSamples =
+    fixedSampleSize === 0 ? Math.min(rawTotalSamples, availStsz) : rawTotalSamples;
+
+  let totalChunks = 0;
+  if (co64Box) {
+    const count = view.getUint32(co64Box.bodyStart + 4, false);
+    const available = Math.max(0, Math.floor((co64Box.end - (co64Box.bodyStart + 8)) / 8));
+    totalChunks = Math.min(count, available);
+  } else if (stcoBox) {
+    const count = view.getUint32(stcoBox.bodyStart + 4, false);
+    const available = Math.max(0, Math.floor((stcoBox.end - (stcoBox.bodyStart + 8)) / 4));
+    totalChunks = Math.min(count, available);
+  }
+
+  if (totalSamples === 0 || totalChunks === 0 || stscFirstChunks.length === 0 || sttsLen === 0) {
+    return {
+      unsupportedReason:
+        'ไฟล์นี้เป็น Fragmented MP4 (โครงสร้าง moof/mdat ไม่มีตารางตำแหน่งเสียงแบบมาตรฐาน)',
+    };
+  }
+
+  const presentationShiftSec = parseElstPresentationShift(
+    data,
+    trakBodyStart,
+    trakEnd,
+    movieTimescale,
+    timescale,
+  );
+
+  // Detect hybrid Fragmented MP4 whose moov only holds a short initial segment.
+  const moovEndPresentationSec = totalDurationTicks / timescale + presentationShiftSec;
+  if (isFragmented && moovEndPresentationSec < range.end - 1) {
+    return {
+      unsupportedReason:
+        'ไฟล์นี้เป็น Fragmented MP4 (เสียงส่วนใหญ่เก็บอยู่ในกล่อง moof/mdat) ซึ่งยังไม่รองรับการดึงเสียงแบบสตรีม',
+    };
+  }
+
+  // Slice ONLY the sampleSizes & chunkOffsets required for [range.start, range.end]
+  const globalMediaStartSec = range.start - presentationShiftSec;
+  const globalMediaEndSec = range.end - presentationShiftSec;
+
+  let chunkOffsetBase = 0;
+  let chunkOffsets = new Float64Array(0);
+  let sampleSizeBase = 0;
+  let sampleSizes: Uint32Array | null = null;
+
+  if (globalMediaEndSec > 0) {
+    const globalStartTick = Math.max(0, Math.floor(globalMediaStartSec * timescale));
+    const globalEndTick = Math.max(
+      globalStartTick + 1,
+      Math.ceil(globalMediaEndSec * timescale),
+    );
+    const globalS0 = findSampleIndexAtMediaTickRaw(
+      finalSttsCounts,
+      finalSttsDeltas,
+      totalSamples,
+      globalStartTick,
+    );
+    const globalS1 = findSampleIndexAtMediaTickRaw(
+      finalSttsCounts,
+      finalSttsDeltas,
+      totalSamples,
+      globalEndTick,
     );
 
-    const parsed: ParsedAudioTrack = {
+    // Extra small margin for AAC preroll (2 samples) & floating-point window boundaries.
+    const globalFetchStart = Math.max(0, globalS0 - 4);
+    const globalFetchEnd = Math.min(totalSamples, globalS1 + 3);
+
+    if (globalFetchEnd > globalFetchStart) {
+      const span = locateChunkSpanForSampleRange(
+        stscFirstChunks,
+        stscSamplesPerChunk,
+        totalChunks,
+        totalSamples,
+        globalFetchStart,
+        globalFetchEnd,
+      );
+
+      const neededChunks = Math.max(0, span.lastChunkIdxExclusive - span.firstChunkIdx);
+      chunkOffsetBase = span.firstChunkIdx;
+      chunkOffsets = new Float64Array(neededChunks);
+
+      if (co64Box) {
+        const basePos = co64Box.bodyStart + 8;
+        for (let i = 0; i < neededChunks; i++) {
+          const chunkIdx = chunkOffsetBase + i;
+          chunkOffsets[i] = readUint64(view, basePos + chunkIdx * 8);
+          if (i > 0 && (i & 65535) === 0) {
+            await yieldToMain(signal);
+          }
+        }
+      } else if (stcoBox) {
+        const basePos = stcoBox.bodyStart + 8;
+        for (let i = 0; i < neededChunks; i++) {
+          const chunkIdx = chunkOffsetBase + i;
+          chunkOffsets[i] = view.getUint32(basePos + chunkIdx * 4, false);
+          if (i > 0 && (i & 65535) === 0) {
+            await yieldToMain(signal);
+          }
+        }
+      }
+
+      if (fixedSampleSize === 0) {
+        sampleSizeBase = Math.max(0, Math.min(totalSamples, span.firstChunkFirstSample));
+        const neededSamples = Math.max(0, globalFetchEnd - sampleSizeBase);
+        sampleSizes = new Uint32Array(neededSamples);
+        const basePos = stszBox.bodyStart + 12;
+        for (let i = 0; i < neededSamples; i++) {
+          const sampleIdx = sampleSizeBase + i;
+          sampleSizes[i] = view.getUint32(basePos + sampleIdx * 4, false);
+          if (i > 0 && (i & 65535) === 0) {
+            await yieldToMain(signal);
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    enabled,
+    track: {
       timescale,
-      totalSamples: sampleSizes ? sampleSizes.length : totalSamples,
+      totalSamples,
+      totalChunks,
       totalDurationTicks,
       presentationShiftSec,
       codec,
-      stts,
-      stsc,
+      sttsCounts: finalSttsCounts,
+      sttsDeltas: finalSttsDeltas,
+      stscFirstChunks,
+      stscSamplesPerChunk,
       fixedSampleSize,
+      sampleSizeBase,
       sampleSizes,
+      chunkOffsetBase,
       chunkOffsets,
-    };
+    },
+  };
+}
 
-    if (!bestTrack || (!bestTrack.enabled && enabled)) {
-      bestTrack = { track: parsed, enabled };
+/**
+ * Parses the audio track from moov. For normal moov (<= 8 MB), reads moov in one
+ * slice and releases it immediately. For unusually large moov (> 8 MB, mostly video tables),
+ * stream-walks moov child headers via 16-byte slices to skip giant video traks and read
+ * ONLY the small audio trak.
+ */
+async function loadAudioTrackFromMoov(
+  file: File,
+  moov: { bodyStart: number; payloadSize: number; sawMoof: boolean },
+  range: TrimRange,
+  onProgress?: ProgressCallback,
+  signal?: AbortSignal,
+): Promise<ParsedAudioTrack> {
+  if (moov.payloadSize <= MOOV_FULL_READ_LIMIT) {
+    reportProgress(onProgress, 5, 'กำลังวิเคราะห์ตารางเสียง (moov)...');
+    let moovData: Uint8Array | null = await readFileSlice(
+      file,
+      moov.bodyStart,
+      moov.payloadSize,
+      signal,
+    );
+
+    const moovEnd = moovData.byteLength;
+    const mvhd = findBox(moovData, 0, moovEnd, 'mvhd');
+    const movieTimescale = mvhd
+      ? parseMvhdTimescaleFromPayload(moovData, mvhd.bodyStart, mvhd.end)
+      : 1000;
+    const topChildren = iterateChildBoxes(moovData, 0, moovEnd);
+    const hasMvex = topChildren.some(box => box.type === 'mvex');
+    const isFragmented = moov.sawMoof || hasMvex;
+
+    let lastUnsupportedReason: string | null = null;
+    let bestTrack: { track: ParsedAudioTrack; enabled: boolean } | null = null;
+
+    for (const box of topChildren) {
+      if (box.type !== 'trak') continue;
+      const parsed = await parseAudioTrakBox(
+        moovData,
+        box.bodyStart,
+        box.end,
+        movieTimescale,
+        range,
+        isFragmented,
+        signal,
+      );
+      if (!parsed) continue;
+      if ('unsupportedReason' in parsed) {
+        lastUnsupportedReason = parsed.unsupportedReason;
+        continue;
+      }
+      if (!bestTrack || (!bestTrack.enabled && parsed.enabled)) {
+        bestTrack = parsed;
+      }
+      if (parsed.enabled) break;
     }
-    if (enabled) break;
+
+    // Release moov buffer immediately so Safari GC can reclaim it before audio decoding.
+    moovData = null;
+    await yieldToMain(signal);
+
+    if (!bestTrack) {
+      throw new Mp4ExtractionUnsupportedError(
+        lastUnsupportedReason || 'ไม่พบแทร็กเสียงที่รองรับในไฟล์วิดีโอนี้',
+      );
+    }
+
+    return bestTrack.track;
+  }
+
+  // Large moov (> 8 MB): stream-walk moov children via 16-byte header reads
+  // so huge video sample tables are never loaded into Safari RAM.
+  reportProgress(onProgress, 5, 'กำลังสแกนแทร็กเสียงจากหัวไฟล์ขนาดใหญ่...');
+
+  const moovEnd = moov.bodyStart + moov.payloadSize;
+  const moovChildren = await listFileChildBoxes(file, moov.bodyStart, moovEnd, 256, signal);
+
+  let movieTimescale = 1000;
+  let hasMvex = false;
+  const trakBoxes: BoxSlice[] = [];
+
+  for (const child of moovChildren) {
+    if (child.type === 'mvex') {
+      hasMvex = true;
+    } else if (child.type === 'mvhd') {
+      const len = Math.min(256, child.end - child.bodyStart);
+      if (len >= 20) {
+        const mvhdData = await readFileSlice(file, child.bodyStart, len, signal);
+        movieTimescale = parseMvhdTimescaleFromPayload(mvhdData, 0, mvhdData.byteLength);
+      }
+    } else if (child.type === 'trak') {
+      trakBoxes.push(child);
+    }
+  }
+
+  const isFragmented = moov.sawMoof || hasMvex;
+  let lastUnsupportedReason: string | null = null;
+  let bestTrack: { track: ParsedAudioTrack; enabled: boolean } | null = null;
+
+  for (const trak of trakBoxes) {
+    throwIfAborted(signal);
+
+    // Probe mdia -> hdlr with 16-byte header reads BEFORE reading trak payload.
+    const trakChildren = await listFileChildBoxes(file, trak.bodyStart, trak.end, 64, signal);
+    const mdia = trakChildren.find(box => box.type === 'mdia');
+    if (!mdia) continue;
+
+    const mdiaChildren = await listFileChildBoxes(file, mdia.bodyStart, mdia.end, 32, signal);
+    const hdlr = mdiaChildren.find(box => box.type === 'hdlr');
+    if (!hdlr || hdlr.end - hdlr.bodyStart < 12) continue;
+
+    const hdlrHeader = await readFileSlice(file, hdlr.bodyStart, 12, signal);
+    if (hdlrHeader.byteLength < 12 || readFourCC(hdlrHeader, 8) !== 'soun') {
+      continue;
+    }
+
+    const trakPayloadSize = trak.end - trak.bodyStart;
+    if (trakPayloadSize > MAX_AUDIO_TRAK_BYTES) {
+      lastUnsupportedReason = 'ตารางแทร็กเสียงในไฟล์นี้มีขนาดใหญ่เกินขีดจำกัดที่ปลอดภัยของหน่วยความจำ';
+      continue;
+    }
+
+    let trakData: Uint8Array | null = await readFileSlice(
+      file,
+      trak.bodyStart,
+      trakPayloadSize,
+      signal,
+    );
+    const parsed = await parseAudioTrakBox(
+      trakData,
+      0,
+      trakData.byteLength,
+      movieTimescale,
+      range,
+      isFragmented,
+      signal,
+    );
+    trakData = null;
+    await yieldToMain(signal);
+
+    if (!parsed) continue;
+    if ('unsupportedReason' in parsed) {
+      lastUnsupportedReason = parsed.unsupportedReason;
+      continue;
+    }
+    if (!bestTrack || (!bestTrack.enabled && parsed.enabled)) {
+      bestTrack = parsed;
+    }
+    if (parsed.enabled) break;
   }
 
   if (!bestTrack) {
@@ -844,86 +1365,78 @@ function parseAudioTrackFromMoov(moovData: Uint8Array): ParsedAudioTrack {
 
 function getSampleSize(track: ParsedAudioTrack, sampleIndex: number): number {
   if (track.fixedSampleSize > 0) return track.fixedSampleSize;
-  return track.sampleSizes ? track.sampleSizes[sampleIndex] : 0;
+  if (!track.sampleSizes) return 0;
+  const localIdx = sampleIndex - track.sampleSizeBase;
+  if (localIdx < 0 || localIdx >= track.sampleSizes.length) return 0;
+  return track.sampleSizes[localIdx];
 }
 
-function findSampleIndexAtMediaTick(
-  track: ParsedAudioTrack,
-  targetTick: number,
-): number {
-  if (targetTick <= 0) return 0;
-
-  let sampleCursor = 0;
-  let tickCursor = 0;
-
-  for (const entry of track.stts) {
-    const runTicks = entry.count * entry.delta;
-    if (tickCursor + runTicks > targetTick) {
-      if (entry.delta <= 0) return Math.min(sampleCursor, track.totalSamples);
-      const offsetInRun = Math.floor((targetTick - tickCursor) / entry.delta);
-      return Math.min(sampleCursor + offsetInRun, track.totalSamples);
-    }
-    sampleCursor += entry.count;
-    tickCursor += runTicks;
-  }
-
-  return track.totalSamples;
-}
-
-function getSampleStartTick(
-  track: ParsedAudioTrack,
-  sampleIndex: number,
-): number {
-  if (sampleIndex <= 0) return 0;
-
-  let remaining = Math.min(sampleIndex, track.totalSamples);
-  let tickCursor = 0;
-
-  for (const entry of track.stts) {
-    if (remaining <= entry.count) {
-      return tickCursor + remaining * entry.delta;
-    }
-    remaining -= entry.count;
-    tickCursor += entry.count * entry.delta;
-  }
-
-  return tickCursor;
+function getChunkOffset(track: ParsedAudioTrack, chunkIdx: number): number {
+  const localIdx = chunkIdx - track.chunkOffsetBase;
+  if (localIdx < 0 || localIdx >= track.chunkOffsets.length) return -1;
+  return track.chunkOffsets[localIdx];
 }
 
 /**
- * Resolves exact 64-bit file byte spans for samples [fromSample, toSample)
- * without walking unnecessary chunks.
+ * Builds a compact TypedArray plan of MP4 audio chunks covering [fromSample, toSample).
+ * Zero per-sample JS object allocations; all sample bytes inside an MP4 chunk are contiguous.
  */
-function resolveSampleByteSpans(
+function buildWindowAudioChunkPlan(
   track: ParsedAudioTrack,
   fromSample: number,
   toSample: number,
-): SampleByteSpan[] {
+): WindowChunkPlan {
   const startIdx = Math.max(0, fromSample);
   const endIdx = Math.min(track.totalSamples, toSample);
-  if (endIdx <= startIdx) return [];
 
-  const isPcm =
-    track.codec.kind === 'pcm_s16le' || track.codec.kind === 'pcm_s16be';
+  let capacity = 64;
+  let fileStarts = new Float64Array(capacity);
+  let byteLengths = new Uint32Array(capacity);
+  let sampleStarts = new Uint32Array(capacity);
+  let sampleEnds = new Uint32Array(capacity);
+  let count = 0;
+  let totalOutputBytes = 0;
+
+  if (endIdx <= startIdx || track.chunkOffsets.length === 0) {
+    return { count: 0, fileStarts, byteLengths, sampleStarts, sampleEnds, totalOutputBytes: 0 };
+  }
+
+  const isAac = track.codec.kind === 'aac';
+  const isPcm = track.codec.kind === 'pcm_s16le' || track.codec.kind === 'pcm_s16be';
   const pcmFrameBytes = Math.max(1, track.codec.channelCount) * 2;
   const fixedBytes =
-    isPcm && track.fixedSampleSize <= 1
-      ? pcmFrameBytes
-      : track.fixedSampleSize;
+    isPcm && track.fixedSampleSize <= 1 ? pcmFrameBytes : track.fixedSampleSize;
 
-  const spans: SampleByteSpan[] = [];
-  const totalChunks = track.chunkOffsets.length;
+  const stscLen = track.stscFirstChunks.length;
+  const totalChunks = track.totalChunks;
   let sampleCursor = 0;
 
-  for (let entryIdx = 0; entryIdx < track.stsc.length; entryIdx++) {
-    const entry = track.stsc[entryIdx];
-    const chunkStart = Math.max(0, entry.firstChunk - 1);
+  function ensureCapacity(): void {
+    if (count < capacity) return;
+    capacity *= 2;
+    const nextFileStarts = new Float64Array(capacity);
+    nextFileStarts.set(fileStarts);
+    fileStarts = nextFileStarts;
+
+    const nextByteLengths = new Uint32Array(capacity);
+    nextByteLengths.set(byteLengths);
+    byteLengths = nextByteLengths;
+
+    const nextSampleStarts = new Uint32Array(capacity);
+    nextSampleStarts.set(sampleStarts);
+    sampleStarts = nextSampleStarts;
+
+    const nextSampleEnds = new Uint32Array(capacity);
+    nextSampleEnds.set(sampleEnds);
+    sampleEnds = nextSampleEnds;
+  }
+
+  for (let entryIdx = 0; entryIdx < stscLen; entryIdx++) {
+    const chunkStart = Math.max(0, track.stscFirstChunks[entryIdx] - 1);
     const nextFirstChunk =
-      entryIdx + 1 < track.stsc.length
-        ? track.stsc[entryIdx + 1].firstChunk - 1
-        : totalChunks;
+      entryIdx + 1 < stscLen ? track.stscFirstChunks[entryIdx + 1] - 1 : totalChunks;
     const chunkEnd = Math.min(totalChunks, nextFirstChunk);
-    const spc = entry.samplesPerChunk;
+    const spc = track.stscSamplesPerChunk[entryIdx];
     const runChunks = Math.max(0, chunkEnd - chunkStart);
     const runSamples = runChunks * spc;
 
@@ -942,26 +1455,52 @@ function resolveSampleByteSpans(
     let chunkFirstSample = sampleCursor + firstChunkOffsetInRun * spc;
 
     while (chunkIdx < chunkEnd && chunkFirstSample < endIdx) {
-      let byteOffset = track.chunkOffsets[chunkIdx];
+      const chunkOffset = getChunkOffset(track, chunkIdx);
       const chunkLastSample = Math.min(track.totalSamples, chunkFirstSample + spc);
 
-      if (isPcm && fixedBytes > 0) {
-        const skipCount = Math.max(0, startIdx - chunkFirstSample);
+      if (chunkOffset >= 0) {
+        const takeStart = Math.max(startIdx, chunkFirstSample);
         const takeEnd = Math.min(endIdx, chunkLastSample);
-        const takeCount = Math.max(0, takeEnd - (chunkFirstSample + skipCount));
-        if (takeCount > 0) {
-          spans.push({
-            fileOffset: byteOffset + skipCount * fixedBytes,
-            size: takeCount * fixedBytes,
-          });
-        }
-      } else {
-        for (let s = chunkFirstSample; s < chunkLastSample; s++) {
-          const size = getSampleSize(track, s);
-          if (s >= startIdx && s < endIdx) {
-            spans.push({ fileOffset: byteOffset, size });
+
+        if (takeEnd > takeStart) {
+          let skipBytes = 0;
+          let takeBytes = 0;
+
+          if (fixedBytes > 0) {
+            skipBytes = (takeStart - chunkFirstSample) * fixedBytes;
+            takeBytes = (takeEnd - takeStart) * fixedBytes;
+            if (isAac) {
+              if (fixedBytes + 7 <= 8191) {
+                totalOutputBytes += (takeEnd - takeStart) * (7 + fixedBytes);
+              }
+            } else {
+              totalOutputBytes += takeBytes;
+            }
+          } else {
+            for (let s = chunkFirstSample; s < takeStart; s++) {
+              skipBytes += getSampleSize(track, s);
+            }
+            for (let s = takeStart; s < takeEnd; s++) {
+              const sz = getSampleSize(track, s);
+              takeBytes += sz;
+              if (isAac) {
+                if (sz > 0 && sz + 7 <= 8191) {
+                  totalOutputBytes += 7 + sz;
+                }
+              } else {
+                totalOutputBytes += sz;
+              }
+            }
           }
-          byteOffset += size;
+
+          if (takeBytes > 0) {
+            ensureCapacity();
+            fileStarts[count] = chunkOffset + skipBytes;
+            byteLengths[count] = takeBytes;
+            sampleStarts[count] = takeStart;
+            sampleEnds[count] = takeEnd;
+            count += 1;
+          }
         }
       }
 
@@ -972,124 +1511,133 @@ function resolveSampleByteSpans(
     sampleCursor += runSamples;
   }
 
-  return spans;
+  return {
+    count,
+    fileStarts,
+    byteLengths,
+    sampleStarts,
+    sampleEnds,
+    totalOutputBytes,
+  };
 }
 
 /**
- * Reads only the required audio sample bytes via file.slice(), coalescing
- * adjacent/nearby audio spans while skipping all video bytes in between.
+ * Reads audio bytes chunk-by-chunk (coalescing ONLY adjacent audio chunks with
+ * gap <= 4 KB, max 1 MB per slice), copies each frame directly into a single
+ * compact window buffer (wrapping AAC frames with 7-byte ADTS headers inline),
+ * releases every temporary slice immediately, and yields periodically to Safari UI.
  */
-async function readAudioSamplePayloads(
+async function readWindowAudioStreamBuffer(
   file: File,
-  spans: SampleByteSpan[],
+  track: ParsedAudioTrack,
+  plan: WindowChunkPlan,
   signal?: AbortSignal,
-): Promise<Uint8Array[]> {
-  if (spans.length === 0) return [];
+): Promise<Uint8Array> {
+  if (plan.count === 0 || plan.totalOutputBytes === 0) {
+    return new Uint8Array(0);
+  }
 
-  const payloads: Uint8Array[] = new Array(spans.length);
+  const out = new Uint8Array(plan.totalOutputBytes);
+  const isAac = track.codec.kind === 'aac';
+  const profile = track.codec.adtsProfile & 0x03;
+  const freqIndex = track.codec.adtsFreqIndex & 0x0f;
+  const chanConfig = track.codec.adtsChannelConfig & 0x07;
+  const fixedSize = track.fixedSampleSize;
 
-  // Group into read batches (contiguous or tiny gap <= 16 KB, max 4 MB per slice).
-  let batchStart = 0;
-  while (batchStart < spans.length) {
+  let outPos = 0;
+  let groupStart = 0;
+  let sliceCounter = 0;
+
+  while (groupStart < plan.count) {
     throwIfAborted(signal);
 
-    const firstSpan = spans[batchStart];
-    const minOffset = firstSpan.fileOffset;
-    let maxEnd = firstSpan.fileOffset + firstSpan.size;
-    let batchEnd = batchStart + 1;
+    const groupFileStart = plan.fileStarts[groupStart];
+    let groupFileEnd = groupFileStart + plan.byteLengths[groupStart];
+    let groupEnd = groupStart + 1;
 
-    while (batchEnd < spans.length) {
-      const next = spans[batchEnd];
-      const nextEnd = next.fileOffset + next.size;
-      const gap = next.fileOffset - maxEnd;
+    while (groupEnd < plan.count) {
+      const nextStart = plan.fileStarts[groupEnd];
+      const nextEnd = nextStart + plan.byteLengths[groupEnd];
+      const gap = nextStart - groupFileEnd;
       if (
-        next.fileOffset >= minOffset &&
+        nextStart >= groupFileStart &&
         gap >= 0 &&
         gap <= MAX_COALESCE_GAP_BYTES &&
-        nextEnd - minOffset <= MAX_COALESCE_READ_BYTES
+        nextEnd - groupFileStart <= MAX_COALESCE_READ_BYTES
       ) {
-        if (nextEnd > maxEnd) maxEnd = nextEnd;
-        batchEnd += 1;
+        if (nextEnd > groupFileEnd) groupFileEnd = nextEnd;
+        groupEnd += 1;
       } else {
         break;
       }
     }
 
-    const totalLen = maxEnd - minOffset;
-    const chunkBytes =
+    const totalLen = groupFileEnd - groupFileStart;
+    let sliceBytes: Uint8Array | null =
       totalLen > 0
-        ? await readFileSlice(file, minOffset, totalLen, signal)
-        : new Uint8Array(0);
+        ? await readFileSlice(file, groupFileStart, totalLen, signal)
+        : null;
 
-    for (let i = batchStart; i < batchEnd; i++) {
-      const span = spans[i];
-      const relStart = span.fileOffset - minOffset;
-      const relEnd = Math.min(chunkBytes.byteLength, relStart + span.size);
-      if (relStart >= 0 && relEnd > relStart) {
-        payloads[i] = chunkBytes.subarray(relStart, relEnd);
-      } else {
-        payloads[i] = new Uint8Array(0);
+    if (sliceBytes && sliceBytes.byteLength > 0) {
+      const sliceLen = sliceBytes.byteLength;
+
+      for (let c = groupStart; c < groupEnd; c++) {
+        let rel = plan.fileStarts[c] - groupFileStart;
+        const chunkLen = plan.byteLengths[c];
+
+        if (isAac) {
+          const sStart = plan.sampleStarts[c];
+          const sEnd = plan.sampleEnds[c];
+          for (let s = sStart; s < sEnd; s++) {
+            const rawLen = fixedSize > 0 ? fixedSize : getSampleSize(track, s);
+            if (
+              rawLen > 0 &&
+              rawLen + 7 <= 8191 &&
+              rel >= 0 &&
+              rel + rawLen <= sliceLen &&
+              outPos + 7 + rawLen <= out.byteLength
+            ) {
+              const frameLength = 7 + rawLen;
+              out[outPos] = 0xff;
+              out[outPos + 1] = 0xf1; // MPEG-4, layer 0, no CRC
+              out[outPos + 2] =
+                ((profile & 0x03) << 6) |
+                ((freqIndex & 0x0f) << 2) |
+                ((chanConfig >> 2) & 0x01);
+              out[outPos + 3] =
+                ((chanConfig & 0x03) << 6) | ((frameLength >> 11) & 0x03);
+              out[outPos + 4] = (frameLength >> 3) & 0xff;
+              out[outPos + 5] = ((frameLength & 0x07) << 5) | 0x1f;
+              out[outPos + 6] = 0xfc;
+              out.set(sliceBytes.subarray(rel, rel + rawLen), outPos + 7);
+              outPos += frameLength;
+            }
+            rel += rawLen;
+          }
+        } else {
+          if (rel >= 0 && chunkLen > 0) {
+            const copyEnd = Math.min(sliceLen, rel + chunkLen);
+            const copyLen = Math.min(copyEnd - rel, out.byteLength - outPos);
+            if (copyLen > 0) {
+              out.set(sliceBytes.subarray(rel, rel + copyLen), outPos);
+              outPos += copyLen;
+            }
+          }
+        }
       }
     }
 
-    batchStart = batchEnd;
-  }
+    // Drop the temporary slice immediately so nothing pins its ArrayBuffer.
+    sliceBytes = null;
+    sliceCounter += 1;
+    groupStart = groupEnd;
 
-  return payloads;
-}
-
-function buildAdtsStream(
-  frames: Uint8Array[],
-  codec: AudioCodecConfig,
-): ArrayBuffer {
-  let totalBytes = 0;
-  for (const frame of frames) {
-    if (frame.byteLength > 0 && frame.byteLength + 7 <= 8191) {
-      totalBytes += 7 + frame.byteLength;
+    if (sliceCounter % SLICE_YIELD_INTERVAL === 0) {
+      await yieldToMain(signal);
     }
   }
 
-  const out = new Uint8Array(totalBytes);
-  const profile = codec.adtsProfile & 0x03;
-  const freqIndex = codec.adtsFreqIndex & 0x0f;
-  const chanConfig = codec.adtsChannelConfig & 0x07;
-
-  let offset = 0;
-  for (const frame of frames) {
-    const rawLen = frame.byteLength;
-    if (rawLen === 0 || rawLen + 7 > 8191) continue;
-
-    const frameLength = 7 + rawLen;
-    out[offset] = 0xff;
-    out[offset + 1] = 0xf1; // MPEG-4, layer 0, no CRC
-    out[offset + 2] =
-      ((profile & 0x03) << 6) |
-      ((freqIndex & 0x0f) << 2) |
-      ((chanConfig >> 2) & 0x01);
-    out[offset + 3] =
-      ((chanConfig & 0x03) << 6) | ((frameLength >> 11) & 0x03);
-    out[offset + 4] = (frameLength >> 3) & 0xff;
-    out[offset + 5] = ((frameLength & 0x07) << 5) | 0x1f;
-    out[offset + 6] = 0xfc;
-    out.set(frame, offset + 7);
-    offset += frameLength;
-  }
-
-  return out.buffer;
-}
-
-function concatFramesToBuffer(frames: Uint8Array[]): ArrayBuffer {
-  let totalBytes = 0;
-  for (const frame of frames) {
-    totalBytes += frame.byteLength;
-  }
-  const out = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const frame of frames) {
-    out.set(frame, offset);
-    offset += frame.byteLength;
-  }
-  return out.buffer;
+  return outPos === out.byteLength ? out : out.slice(0, outPos);
 }
 
 function createAudioContext(): AudioContext {
@@ -1135,58 +1683,123 @@ function decodeAudioCompat(
   });
 }
 
-function downsampleMonoFloatToInt16(
+/**
+ * Pure-JS downmix + resampling into a pre-allocated Mono 16 kHz Int16Array.
+ * Avoids OfflineAudioContext (prevents Safari WebKit memory leaks) and allocates zero heap buffers.
+ */
+function downsampleMonoFloatToInt16Into(
   channels: Float32Array[],
   srcSampleRate: number,
   trimStartSec: number,
+  out: Int16Array,
+  outOffset: number,
   targetSamples: number,
   leadingSilenceSamples = 0,
-): Int16Array {
-  const out = new Int16Array(targetSamples);
+): void {
   const numChannels = channels.length;
-  if (numChannels === 0 || targetSamples <= 0) return out;
+  if (numChannels === 0 || targetSamples <= 0) return;
 
   const srcLen = channels[0].length;
-  if (srcLen === 0) return out;
+  if (srcLen === 0) return;
 
-  const startOut = Math.min(targetSamples, Math.max(0, leadingSilenceSamples));
+  const maxWritable = Math.min(targetSamples, out.length - outOffset);
+  if (maxWritable <= 0) return;
+
+  const startLocal = Math.min(maxWritable, Math.max(0, leadingSilenceSamples));
   const ratio = srcSampleRate / TARGET_SAMPLE_RATE;
   const srcOffset = Math.max(0, trimStartSec * srcSampleRate);
 
   if (ratio >= 1) {
-    // Fractional box-filter downsampling (anti-aliased, crisp speech)
-    for (let i = startOut; i < targetSamples; i++) {
-      const start = srcOffset + (i - startOut) * ratio;
-      if (start >= srcLen) break;
-      const end = Math.min(srcLen, start + ratio);
-      const firstIdx = Math.floor(start);
-      const lastIdx = Math.min(srcLen - 1, Math.floor(end));
+    // Anti-aliased box-filter downsampling (fast unrolled paths for mono & stereo)
+    if (numChannels === 1) {
+      const ch0 = channels[0];
+      for (let i = startLocal; i < maxWritable; i++) {
+        const start = srcOffset + (i - startLocal) * ratio;
+        if (start >= srcLen) break;
+        const end = start + ratio < srcLen ? start + ratio : srcLen;
+        const firstIdx = Math.floor(start);
+        const lastIdx = Math.min(srcLen - 1, Math.floor(end));
 
-      let sum = 0;
-      let weightSum = 0;
-
-      for (let s = firstIdx; s <= lastIdx; s++) {
-        const wStart = Math.max(start, s);
-        const wEnd = Math.min(end, s + 1);
-        const weight = wEnd - wStart;
-        if (weight <= 0) continue;
-
-        let sampleMono = 0;
-        for (let c = 0; c < numChannels; c++) {
-          sampleMono += channels[c][s];
+        let sum = 0;
+        let weightSum = 0;
+        for (let s = firstIdx; s <= lastIdx; s++) {
+          const wStart = start > s ? start : s;
+          const wEnd = end < s + 1 ? end : s + 1;
+          const weight = wEnd - wStart;
+          if (weight > 0) {
+            sum += ch0[s] * weight;
+            weightSum += weight;
+          }
         }
-        sum += (sampleMono / numChannels) * weight;
-        weightSum += weight;
-      }
 
-      const value = weightSum > 0 ? sum / weightSum : 0;
-      const clamped = value < -1 ? -1 : value > 1 ? 1 : value;
-      out[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+        const value = weightSum > 0 ? sum / weightSum : 0;
+        const clamped = value < -1 ? -1 : value > 1 ? 1 : value;
+        out[outOffset + i] =
+          clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+      }
+    } else if (numChannels === 2) {
+      const ch0 = channels[0];
+      const ch1 = channels[1];
+      for (let i = startLocal; i < maxWritable; i++) {
+        const start = srcOffset + (i - startLocal) * ratio;
+        if (start >= srcLen) break;
+        const end = start + ratio < srcLen ? start + ratio : srcLen;
+        const firstIdx = Math.floor(start);
+        const lastIdx = Math.min(srcLen - 1, Math.floor(end));
+
+        let sum = 0;
+        let weightSum = 0;
+        for (let s = firstIdx; s <= lastIdx; s++) {
+          const wStart = start > s ? start : s;
+          const wEnd = end < s + 1 ? end : s + 1;
+          const weight = wEnd - wStart;
+          if (weight > 0) {
+            sum += (ch0[s] + ch1[s]) * 0.5 * weight;
+            weightSum += weight;
+          }
+        }
+
+        const value = weightSum > 0 ? sum / weightSum : 0;
+        const clamped = value < -1 ? -1 : value > 1 ? 1 : value;
+        out[outOffset + i] =
+          clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+      }
+    } else {
+      const invChannels = 1 / numChannels;
+      for (let i = startLocal; i < maxWritable; i++) {
+        const start = srcOffset + (i - startLocal) * ratio;
+        if (start >= srcLen) break;
+        const end = start + ratio < srcLen ? start + ratio : srcLen;
+        const firstIdx = Math.floor(start);
+        const lastIdx = Math.min(srcLen - 1, Math.floor(end));
+
+        let sum = 0;
+        let weightSum = 0;
+        for (let s = firstIdx; s <= lastIdx; s++) {
+          const wStart = start > s ? start : s;
+          const wEnd = end < s + 1 ? end : s + 1;
+          const weight = wEnd - wStart;
+          if (weight <= 0) continue;
+
+          let sampleMono = 0;
+          for (let c = 0; c < numChannels; c++) {
+            sampleMono += channels[c][s];
+          }
+          sum += sampleMono * invChannels * weight;
+          weightSum += weight;
+        }
+
+        const value = weightSum > 0 ? sum / weightSum : 0;
+        const clamped = value < -1 ? -1 : value > 1 ? 1 : value;
+        out[outOffset + i] =
+          clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+      }
     }
   } else {
     // Linear interpolation upsampling
-    for (let i = startOut; i < targetSamples; i++) {
-      const pos = srcOffset + (i - startOut) * ratio;
+    const invChannels = 1 / numChannels;
+    for (let i = startLocal; i < maxWritable; i++) {
+      const pos = srcOffset + (i - startLocal) * ratio;
       if (pos >= srcLen) break;
       const idx0 = Math.floor(pos);
       const idx1 = Math.min(srcLen - 1, idx0 + 1);
@@ -1198,46 +1811,52 @@ function downsampleMonoFloatToInt16(
         v0 += channels[c][idx0];
         v1 += channels[c][idx1];
       }
-      const value = ((v0 * (1 - frac)) + (v1 * frac)) / numChannels;
+      const value = (v0 * (1 - frac) + v1 * frac) * invChannels;
       const clamped = value < -1 ? -1 : value > 1 ? 1 : value;
-      out[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+      out[outOffset + i] =
+        clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
     }
   }
-
-  return out;
 }
 
-function decodePcmPayloadsToMono16k(
-  payloads: Uint8Array[],
+function decodePcmBytesIntoMono16k(
+  bytes: Uint8Array,
   codec: AudioCodecConfig,
   trimStartSec: number,
+  out: Int16Array,
+  outOffset: number,
   targetSamples: number,
   leadingSilenceSamples: number,
-): Int16Array {
-  const bytes = new Uint8Array(concatFramesToBuffer(payloads));
+): void {
   const numChannels = Math.max(1, codec.channelCount);
   const frameBytes = numChannels * 2;
   const totalFrames = Math.floor(bytes.byteLength / frameBytes);
+  if (totalFrames === 0) return;
+
   const littleEndian = codec.kind === 'pcm_s16le';
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const invChannels = 1 / numChannels;
 
-  const mono = new Float32Array(totalFrames);
+  let mono: Float32Array | null = new Float32Array(totalFrames);
   for (let f = 0; f < totalFrames; f++) {
     let sum = 0;
     const base = f * frameBytes;
     for (let c = 0; c < numChannels; c++) {
       sum += view.getInt16(base + c * 2, littleEndian) / 32768;
     }
-    mono[f] = sum / numChannels;
+    mono[f] = sum * invChannels;
   }
 
-  return downsampleMonoFloatToInt16(
+  downsampleMonoFloatToInt16Into(
     [mono],
     codec.sampleRate,
     trimStartSec,
+    out,
+    outOffset,
     targetSamples,
     leadingSilenceSamples,
   );
+  mono = null;
 }
 
 function buildWavHeader(pcmByteLength: number): ArrayBuffer {
@@ -1269,8 +1888,9 @@ function buildWavHeader(pcmByteLength: number): ArrayBuffer {
 
 /**
  * Extracts audio from an MP4/M4V/MOV file (including 5 GB+ 64-bit co64 files)
- * over [range.start, range.end] using streaming file.slice() reads and
- * short chunked AudioContext decoding to keep iPadOS RAM well below 100 MB.
+ * over [range.start, range.end] using chunk-level streaming file.slice() reads,
+ * short 10–12s decode windows, pre-allocated Mono 16 kHz Int16Array buffers,
+ * and regular event-loop yields so Safari on iPadOS never freezes or OOM crashes.
  */
 export async function extractMp4AudioChunksStreaming(
   file: File,
@@ -1281,15 +1901,19 @@ export async function extractMp4AudioChunksStreaming(
   throwIfAborted(signal);
 
   const totalDuration = Math.max(0.1, range.end - range.start);
-  reportProgress(onProgress, 2, 'กำลังอ่านโครงสร้างไฟล์วิดีโอ (สตรีมมิ่ง)');
+  const effectiveRange: TrimRange = {
+    start: range.start,
+    end: range.start + totalDuration,
+  };
+  reportProgress(onProgress, 2, 'กำลังอ่านหัวไฟล์ MP4...');
+  await yieldToMain(signal);
 
-  // 1. Locate and parse ONLY the moov box (mdat is skipped via 16-byte header reads).
-  let moovData: Uint8Array | null = await readMoovBox(file, signal);
-  const track = parseAudioTrackFromMoov(moovData);
-  // Release moov buffer immediately so only compact typed arrays stay in RAM.
-  moovData = null;
+  // 1. Locate moov via 16-byte header reads (skips mdat completely) and parse ONLY the audio track.
+  const moovLoc = await locateMoovBox(file, signal);
+  const track = await loadAudioTrackFromMoov(file, moovLoc, effectiveRange, onProgress, signal);
 
-  reportProgress(onProgress, 8, 'กำลังคำนวณช่วงเสียงที่เลือก');
+  reportProgress(onProgress, 8, 'กำลังคำนวณช่วงเสียงที่เลือก...');
+  await yieldToMain(signal);
 
   const decodeWindowSec =
     track.codec.channelCount > 2
@@ -1297,12 +1921,25 @@ export async function extractMp4AudioChunksStreaming(
       : DECODE_WINDOW_SECONDS_STEREO;
 
   const totalWavChunks = Math.max(1, Math.ceil(totalDuration / WAV_CHUNK_MAX_SECONDS));
+
+  // Pre-calculate exact window count for granular progress reporting.
+  let totalWindows = 0;
+  for (let wavIdx = 0; wavIdx < totalWavChunks; wavIdx++) {
+    const chunkLocalStart = wavIdx * WAV_CHUNK_MAX_SECONDS;
+    const chunkDurationSec = Math.min(
+      WAV_CHUNK_MAX_SECONDS,
+      totalDuration - chunkLocalStart,
+    );
+    totalWindows += Math.max(1, Math.ceil((chunkDurationSec - 1e-4) / decodeWindowSec));
+  }
+
   const needsWebAudio = track.codec.kind === 'aac' || track.codec.kind === 'mp3';
   const audioCtx = needsWebAudio ? createAudioContext() : null;
   const outputChunks: AudioChunk[] = [];
 
   try {
     let processedDuration = 0;
+    let currentWindow = 0;
 
     for (let wavIdx = 0; wavIdx < totalWavChunks; wavIdx++) {
       throwIfAborted(signal);
@@ -1315,17 +1952,19 @@ export async function extractMp4AudioChunksStreaming(
       );
       const chunkEndSec = chunkStartSec + chunkDurationSec;
 
-      const pcmParts: ArrayBuffer[] = [];
-      let pcmTotalBytes = 0;
-      let emittedSamplesInChunk = 0;
       const totalTargetSamplesInChunk = Math.max(
         1,
         Math.round(chunkDurationSec * TARGET_SAMPLE_RATE),
       );
 
+      // Pre-allocate ONE contiguous Int16Array per WAV chunk (zero-initialized for silence).
+      const chunkPcm = new Int16Array(totalTargetSamplesInChunk);
+      let emittedSamplesInChunk = 0;
+
       let winStart = chunkStartSec;
       while (winStart < chunkEndSec - 1e-4) {
         throwIfAborted(signal);
+        currentWindow += 1;
 
         const winEnd = Math.min(chunkEndSec, winStart + decodeWindowSec);
         const isLastWindow = winEnd >= chunkEndSec - 1e-4;
@@ -1336,6 +1975,13 @@ export async function extractMp4AudioChunksStreaming(
               Math.round((winEnd - chunkStartSec) * TARGET_SAMPLE_RATE) -
                 emittedSamplesInChunk,
             );
+
+        const basePct = 10 + (processedDuration / totalDuration) * 84;
+        reportProgress(
+          onProgress,
+          basePct,
+          `กำลังดึงเสียงท่อนที่ ${currentWindow}/${totalWindows}...`,
+        );
 
         // Convert presentation timestamps to track media ticks (accounting for elst)
         const mediaStartSec = winStart - track.presentationShiftSec;
@@ -1348,20 +1994,20 @@ export async function extractMp4AudioChunksStreaming(
         if (s1 < track.totalSamples) s1 += 1; // include boundary sample covering endTick
 
         if (mediaEndSec <= 0 || s0 >= track.totalSamples || s1 <= s0) {
-          // Before track start (elst delay) or beyond audio track end: pad silence.
-          const silence = new Int16Array(winTargetSamples);
-          const silenceBuf = silence.buffer as ArrayBuffer;
-          pcmParts.push(silenceBuf);
-          pcmTotalBytes += silenceBuf.byteLength;
+          // Pre-allocated chunkPcm is already zero-filled (silence).
           emittedSamplesInChunk += winTargetSamples;
         } else {
           // Add up to 2 preroll samples for clean AAC MDCT overlap initialization.
-          const prerollCount =
-            track.codec.kind === 'aac' ? Math.min(2, s0) : 0;
+          const prerollCount = track.codec.kind === 'aac' ? Math.min(2, s0) : 0;
           const fetchStart = s0 - prerollCount;
 
-          const spans = resolveSampleByteSpans(track, fetchStart, s1);
-          const payloads = await readAudioSamplePayloads(file, spans, signal);
+          const plan = buildWindowAudioChunkPlan(track, fetchStart, s1);
+          let windowStream: Uint8Array | null = await readWindowAudioStreamBuffer(
+            file,
+            track,
+            plan,
+            signal,
+          );
 
           const fetchStartMediaSec =
             getSampleStartTick(track, fetchStart) / track.timescale;
@@ -1373,80 +2019,55 @@ export async function extractMp4AudioChunksStreaming(
             Math.round((fetchStartPresSec - winStart) * TARGET_SAMPLE_RATE),
           );
 
-          let pcmInt16: Int16Array;
+          if (windowStream.byteLength > 0) {
+            if (audioCtx && (track.codec.kind === 'aac' || track.codec.kind === 'mp3')) {
+              let encodedBuffer: ArrayBuffer | null =
+                windowStream.byteOffset === 0 &&
+                windowStream.byteLength === windowStream.buffer.byteLength
+                  ? (windowStream.buffer as ArrayBuffer)
+                  : (windowStream.slice().buffer as ArrayBuffer);
+              windowStream = null;
 
-          if (audioCtx && track.codec.kind === 'aac') {
-            let adtsBuffer: ArrayBuffer | null = buildAdtsStream(
-              payloads,
-              track.codec,
-            );
-            payloads.length = 0;
-
-            if (adtsBuffer.byteLength === 0) {
-              pcmInt16 = new Int16Array(winTargetSamples);
-            } else {
               let decoded: AudioBuffer | null = await decodeAudioCompat(
                 audioCtx,
-                adtsBuffer,
+                encodedBuffer,
               );
-              adtsBuffer = null;
+              encodedBuffer = null;
 
               const channels: Float32Array[] = [];
               for (let c = 0; c < decoded.numberOfChannels; c++) {
                 channels.push(decoded.getChannelData(c));
               }
-              pcmInt16 = downsampleMonoFloatToInt16(
+
+              downsampleMonoFloatToInt16Into(
                 channels,
                 decoded.sampleRate,
                 trimStartSec,
+                chunkPcm,
+                emittedSamplesInChunk,
                 winTargetSamples,
                 leadingSilenceSamples,
               );
+
               channels.length = 0;
               decoded = null;
-            }
-          } else if (audioCtx && track.codec.kind === 'mp3') {
-            let mp3Buffer: ArrayBuffer | null = concatFramesToBuffer(payloads);
-            payloads.length = 0;
-
-            if (mp3Buffer.byteLength === 0) {
-              pcmInt16 = new Int16Array(winTargetSamples);
             } else {
-              let decoded: AudioBuffer | null = await decodeAudioCompat(
-                audioCtx,
-                mp3Buffer,
-              );
-              mp3Buffer = null;
-
-              const channels: Float32Array[] = [];
-              for (let c = 0; c < decoded.numberOfChannels; c++) {
-                channels.push(decoded.getChannelData(c));
-              }
-              pcmInt16 = downsampleMonoFloatToInt16(
-                channels,
-                decoded.sampleRate,
+              decodePcmBytesIntoMono16k(
+                windowStream,
+                track.codec,
                 trimStartSec,
+                chunkPcm,
+                emittedSamplesInChunk,
                 winTargetSamples,
                 leadingSilenceSamples,
               );
-              channels.length = 0;
-              decoded = null;
+              windowStream = null;
             }
           } else {
-            pcmInt16 = decodePcmPayloadsToMono16k(
-              payloads,
-              track.codec,
-              trimStartSec,
-              winTargetSamples,
-              leadingSilenceSamples,
-            );
-            payloads.length = 0;
+            windowStream = null;
           }
 
-          const pcmBuf = pcmInt16.buffer as ArrayBuffer;
-          pcmParts.push(pcmBuf);
-          pcmTotalBytes += pcmBuf.byteLength;
-          emittedSamplesInChunk += pcmInt16.length;
+          emittedSamplesInChunk += winTargetSamples;
         }
 
         processedDuration += winEnd - winStart;
@@ -1455,20 +2076,33 @@ export async function extractMp4AudioChunksStreaming(
           onProgress,
           pct,
           totalWavChunks > 1
-            ? `กำลังแยกเสียงแบบสตรีม ส่วนที่ ${wavIdx + 1}/${totalWavChunks} · 16 kHz Mono`
-            : 'กำลังแยกเสียงแบบสตรีม · 16 kHz Mono',
+            ? `กำลังดึงเสียงท่อนที่ ${currentWindow}/${totalWindows} (ส่วนที่ ${wavIdx + 1}/${totalWavChunks}) · 16 kHz Mono`
+            : `กำลังดึงเสียงท่อนที่ ${currentWindow}/${totalWindows} · 16 kHz Mono`,
         );
 
         winStart = winEnd;
+
+        // Yield after every 10–12s window so Safari repaints progress and GC frees AudioBuffer.
+        await yieldToMain(signal);
       }
 
-      if (pcmTotalBytes === 0) {
+      if (chunkPcm.byteLength === 0) {
         throw new Error('ไม่พบข้อมูลเสียงในช่วงเวลาที่เลือก');
       }
 
-      const wavHeader = buildWavHeader(pcmTotalBytes);
-      const blob = new Blob([wavHeader, ...pcmParts], { type: 'audio/wav' });
-      pcmParts.length = 0;
+      reportProgress(
+        onProgress,
+        96,
+        totalWavChunks > 1
+          ? `กำลังประกอบไฟล์เสียง WAV ส่วนที่ ${wavIdx + 1}/${totalWavChunks}...`
+          : 'กำลังประกอบไฟล์เสียง WAV...',
+      );
+      await yieldToMain(signal);
+
+      const wavHeader = buildWavHeader(chunkPcm.byteLength);
+      const blob = new Blob([wavHeader, chunkPcm.buffer as ArrayBuffer], {
+        type: 'audio/wav',
+      });
 
       outputChunks.push({
         blob,
