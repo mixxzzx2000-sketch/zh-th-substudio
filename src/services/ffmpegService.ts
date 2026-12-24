@@ -1,6 +1,10 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
 import { fetchFile, toBlobURL } from '@ffmpeg/util';
 import type { ProcessingProgress, TrimRange } from '../types';
+import {
+  extractMp4AudioChunksStreaming,
+  isMp4ContainerFile,
+} from '../utils/mp4AudioExtractor';
 
 export interface AudioChunk {
   blob: Blob;
@@ -13,6 +17,14 @@ export interface AudioChunk {
 
 const MAX_CHUNK_BYTES = 24 * 1024 * 1024;
 const CHUNK_SECONDS = 600;
+const FFMPEG_FALLBACK_MAX_BYTES = 250 * 1024 * 1024;
+
+function formatReadableSize(bytes: number): string {
+  if (bytes < 1024 ** 3) {
+    return `${(bytes / 1024 ** 2).toFixed(0)} MB`;
+  }
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+}
 
 const CORE_SOURCES = [
   'https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm',
@@ -385,11 +397,47 @@ export async function extractAudioChunks(
   file: File,
   range: TrimRange,
   onProgress?: (p: ProcessingProgress) => void,
+  signal?: AbortSignal,
 ): Promise<AudioChunk[]> {
   const duration = validateRange(range);
 
   if (file.size === 0) {
     throw new Error('ไฟล์วิดีโอว่างเปล่า');
+  }
+
+  if (signal?.aborted) {
+    throw new DOMException('ยกเลิกการแยกเสียงแล้ว', 'AbortError');
+  }
+
+  // Prefer streaming range demuxing for MP4/M4V/MOV (supports 5 GB+ 64-bit co64 files with low RAM).
+  const isMp4 = await isMp4ContainerFile(file, signal);
+  if (isMp4) {
+    try {
+      return await extractMp4AudioChunksStreaming(file, range, onProgress, signal);
+    } catch (error) {
+      if (
+        signal?.aborted ||
+        (error instanceof DOMException && error.name === 'AbortError')
+      ) {
+        throw error;
+      }
+
+      // Never load > 250 MB files wholly into JS RAM / FFmpeg MEMFS on iPadOS.
+      if (file.size > FFMPEG_FALLBACK_MAX_BYTES) {
+        const reason =
+          error instanceof Error && error.message
+            ? error.message
+            : 'โครงสร้างไฟล์ยังไม่รองรับการดึงเสียงแบบสตรีม';
+        throw new Error(
+          `ไม่สามารถดึงเสียงแบบสตรีมจากไฟล์ขนาด ${formatReadableSize(file.size)} ได้ (${reason}) และระบบขอหยุดก่อนโหลดทั้งไฟล์เพื่อป้องกันแท็บเบราว์เซอร์เด้ง กรุณาใช้ไฟล์ MP4/MOV เสียง AAC หรือ MP3 มาตรฐาน`,
+        );
+      }
+      // Small MP4/MOV (<= 250 MB) with unusual codec/fragmented structure falls back to FFmpeg below.
+    }
+  } else if (file.size > FFMPEG_FALLBACK_MAX_BYTES) {
+    throw new Error(
+      `ไฟล์ขนาด ${formatReadableSize(file.size)} ไม่ใช่รูปแบบ MP4/M4V/MOV จึงไม่สามารถดึงเสียงแบบสตรีมได้ และใหญ่เกินขีดจำกัดที่ปลอดภัยของหน่วยความจำเบราว์เซอร์ (250 MB สำหรับไฟล์รูปแบบอื่น) เพื่อป้องกันแท็บเด้ง กรุณาแปลงคอนเทนเนอร์เป็น MP4/MOV (AAC)`,
+    );
   }
 
   return runExclusive(async () => {

@@ -1597,8 +1597,8 @@ export default function App() {
 
     videoRef.current?.pause();
 
-    void runJob('loading-ffmpeg', 'กำลังเตรียม FFmpeg', async (signal, report) => {
-      const chunks = await extractAudioChunks(source, selection, report);
+    void runJob('extracting-audio', 'กำลังเตรียมแยกเสียง', async (signal, report) => {
+      const chunks = await extractAudioChunks(source, selection, report, signal);
 
       if (signal.aborted) return;
 
