@@ -1988,7 +1988,7 @@ export default function App() {
       <main className="workspace grid grid-cols-1 lg:grid-cols-12">
         <div className="stage lg:col-span-7">
           <section ref={cinemaPlayerRef}
-            className={`cinema enter${isFullscreen ? ' is-fullscreen' : ''}`}
+            className={isFullscreen ? 'cinema is-fullscreen' : 'cinema enter'}
             aria-label="วิดีโอต้นฉบับ"
             data-drag={dragging}
             data-loaded={!!videoURL}

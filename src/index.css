@@ -592,11 +592,20 @@ button:active:not(:disabled, .drop-target), .model-picker:active,
   margin: 0;
   border-radius: 0;
   background: #000;
+  box-shadow: none;
+  /* autoprefixer: ignore next */
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  transform: none;
+  animation: none;
   overflow: hidden;
+  z-index: 9999;
 }
 .cinema.is-fullscreen::after,
 .cinema:fullscreen::after,
 .cinema:-webkit-full-screen::after {
+  display: none;
+  content: none;
   box-shadow: none;
 }
 .cinema.is-fullscreen .cinema-screen,
@@ -606,7 +615,11 @@ button:active:not(:disabled, .drop-target), .model-picker:active,
   inset: 0;
   width: 100%;
   height: 100%;
+  max-width: none;
+  max-height: none;
+  min-height: 0;
   aspect-ratio: auto;
+  border-radius: 0;
   background: #000;
 }
 .cinema.is-fullscreen .cinema-screen video,
@@ -616,29 +629,35 @@ button:active:not(:disabled, .drop-target), .model-picker:active,
   inset: 0;
   width: 100%;
   height: 100%;
+  max-width: none;
+  max-height: none;
   object-fit: cover;
 }
 .cinema.is-fullscreen .player-controls,
 .cinema:fullscreen .player-controls,
 .cinema:-webkit-full-screen .player-controls {
   position: fixed;
-  left: 16px;
-  right: 16px;
-  bottom: 16px;
+  left: 0;
+  right: 0;
+  bottom: 0;
   z-index: 30;
   border-top: 0;
-  border-radius: 9999px;
-  padding: 8px 14px;
-  background: linear-gradient(155deg, rgba(208, 232, 255, 0.14), rgba(102, 140, 206, 0.06)), rgba(10, 18, 34, 0.72);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.28),
-    inset 0 0 0 1px rgba(210, 232, 255, 0.14),
-    0 14px 36px -10px rgba(0, 0, 0, 0.75);
+  border-radius: 0;
+  padding: 28px max(clamp(12px, 2vw, 22px), var(--safe-right)) calc(14px + var(--safe-bottom)) max(clamp(12px, 2vw, 22px), var(--safe-left));
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.84) 0%, rgba(0, 0, 0, 0.44) 60%, rgba(0, 0, 0, 0) 100%);
+  /* autoprefixer: ignore next */
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
   opacity: 1;
-  transition: opacity 0.2s ease;
+  visibility: visible;
+  transition: opacity 0.2s ease, visibility 0.2s ease;
 }
-.cinema[data-controls-hidden="true"] .player-controls {
+.cinema.is-fullscreen[data-controls-hidden="true"] .player-controls,
+.cinema:fullscreen[data-controls-hidden="true"] .player-controls,
+.cinema:-webkit-full-screen[data-controls-hidden="true"] .player-controls {
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
 }
 .cinema[data-controls-hidden="true"] .cinema-screen video {
@@ -1866,8 +1885,21 @@ select.glass-input {
 .cinema.is-fullscreen .cinema-captions,
 .cinema:fullscreen .cinema-captions,
 .cinema:-webkit-full-screen .cinema-captions {
-  bottom: clamp(44px, 8vh, 88px) !important;
-  z-index: 20 !important;
+  position: fixed !important;
+  left: 50% !important;
+  right: auto !important;
+  width: min(92vw, 1100px) !important;
+  transform: translateX(-50%) !important;
+  bottom: clamp(22px, 5.5vh, 52px) !important;
+  z-index: 25 !important;
+  pointer-events: none !important;
+  animation: none !important;
+  transition: bottom 0.2s ease !important;
+}
+.cinema.is-fullscreen[data-controls-hidden="false"] .cinema-captions,
+.cinema:fullscreen[data-controls-hidden="false"] .cinema-captions,
+.cinema:-webkit-full-screen[data-controls-hidden="false"] .cinema-captions {
+  bottom: calc(84px + var(--safe-bottom)) !important;
 }
 .cinema.is-fullscreen .cinema-captions span,
 .cinema:fullscreen .cinema-captions span,
