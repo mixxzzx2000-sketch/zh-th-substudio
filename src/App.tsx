@@ -1,5 +1,7 @@
 import {
+  lazy,
   memo,
+  Suspense,
   type CSSProperties,
   type KeyboardEvent,
   type MouseEvent,
@@ -38,7 +40,6 @@ import {
   SkipBack,
   SkipForward,
   SlidersHorizontal,
-  ArrowRight,
   Captions,
   CheckCircle2,
   ChevronLeft,
@@ -60,9 +61,11 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import GlossaryModal from './components/GlossaryModal';
-import LibraryModal from './components/LibraryModal';
-import SettingsModal from './components/SettingsModal';
+import SubtitleRow from './components/SubtitleRow';
+
+const GlossaryModal = lazy(() => import('./components/GlossaryModal'));
+const LibraryModal = lazy(() => import('./components/LibraryModal'));
+const SettingsModal = lazy(() => import('./components/SettingsModal'));
 import {
   OPENROUTER_MODEL_PRESETS,
   type AppSettings,
@@ -204,6 +207,73 @@ const EMPTY_STORAGE_SUMMARY: StorageSummary = {
 };
 
 const PAGE_SIZE = 40;
+
+function formatPlayerClock(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '00:00';
+  const total = Math.floor(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total / 60) % 60;
+  const secs = total % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hours > 0
+    ? `${hours}:${pad(minutes)}:${pad(secs)}`
+    : `${pad(minutes)}:${pad(secs)}`;
+}
+
+/** O(log N) binary search for the active subtitle cue covering timeSec. */
+function findActiveCueIndex(list: SubtitleCue[], timeSec: number): number {
+  if (list.length === 0) return -1;
+  let low = 0;
+  let high = list.length - 1;
+  let candidate = -1;
+
+  while (low <= high) {
+    const middle = (low + high) >>> 1;
+    if (list[middle].start <= timeSec) {
+      candidate = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+
+  if (candidate >= 0 && timeSec < list[candidate].end) {
+    return candidate;
+  }
+  return -1;
+}
+
+/** O(log N) binary search by ascending cue ID with linear fallback. */
+function findCueIndexById(list: SubtitleCue[], id: number): number {
+  let low = 0;
+  let high = list.length - 1;
+
+  while (low <= high) {
+    const middle = (low + high) >>> 1;
+    const midId = list[middle].id;
+    if (midId === id) return middle;
+    if (midId < id) {
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+
+  return list.findIndex(cue => cue.id === id);
+}
+
+/** Explicitly purges WebKit video decoder buffers before revoking a Blob URL or unmounting. */
+function releaseVideoElement(video: HTMLVideoElement | null): void {
+  if (!video) return;
+  try {
+    video.pause();
+    video.removeAttribute('src');
+    video.srcObject = null;
+    video.load();
+  } catch {
+    // Ignore media teardown errors during unmount.
+  }
+}
 
 const DISPLAY_MODES: {
   value: SubtitleDisplayMode;
@@ -584,12 +654,29 @@ export default function App() {
   const draftEditTimerRef = useRef<number | null>(null);
   const fileStateRef = useRef<File | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const scrubberRef = useRef<HTMLInputElement>(null);
+  const playerClockRef = useRef<HTMLSpanElement>(null);
+  const dockClockRef = useRef<HTMLSpanElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const stageRef = useRef<ProcessingStage>('idle');
   const previewEndRef = useRef<number | null>(null);
   const videoUrlRef = useRef('');
+  const currentTimeRef = useRef(0);
+  const lastUiSyncAtRef = useRef(0);
+  const lastDisplaySecRef = useRef(-1);
+  const activeCueIdRef = useRef<number | undefined>(undefined);
+  const activeCuesRef = useRef<SubtitleCue[]>([]);
+  const durationRef = useRef(0);
+  const readyRef = useRef(false);
+  const isProcessingRef = useRef(false);
+  const onlyUntranslatedRef = useRef(false);
+  const cuesRef = useRef<SubtitleCue[]>(cues);
+  const settingsRef = useRef<AppSettings>(settings);
+  const rangeRef = useRef<TrimRange>(range);
+  const transcriptRangeRef = useRef<TrimRange | null>(transcriptRange);
+  const batchStatesRef = useRef<Record<number, BatchState>>(batchStates);
   const activeLibraryIdRef = useRef<string | null>(null);
   const pendingRestorePositionRef = useRef<number | null>(null);
   const lastSavedPositionRef = useRef<{
@@ -600,6 +687,36 @@ export default function App() {
 
   activeLibraryIdRef.current = activeLibraryId;
   fileStateRef.current = file;
+  durationRef.current = duration;
+  onlyUntranslatedRef.current = onlyUntranslated;
+  cuesRef.current = cues;
+  settingsRef.current = settings;
+  rangeRef.current = range;
+  transcriptRangeRef.current = transcriptRange;
+  batchStatesRef.current = batchStates;
+
+  const syncTimeDom = useCallback((timeSec: number, durSec: number) => {
+    const safeTime = Number.isFinite(timeSec) && timeSec > 0 ? timeSec : 0;
+    const safeDur = Number.isFinite(durSec) && durSec > 0 ? durSec : 0;
+    const clamped = safeDur > 0 ? Math.min(safeTime, safeDur) : safeTime;
+    const ratio = safeDur > 0 ? Math.min(1, Math.max(0, clamped / safeDur)) : 0;
+
+    if (playheadRef.current) {
+      playheadRef.current.style.transform = `translateX(${ratio * 100}%)`;
+    }
+    if (scrubberRef.current) {
+      scrubberRef.current.value = String(clamped);
+      scrubberRef.current.style.setProperty('--scrub-progress', `${ratio * 100}%`);
+    }
+    const playerText = formatPlayerClock(clamped);
+    if (playerClockRef.current && playerClockRef.current.textContent !== playerText) {
+      playerClockRef.current.textContent = playerText;
+    }
+    const dockText = formatDisplayTime(clamped);
+    if (dockClockRef.current && dockClockRef.current.textContent !== dockText) {
+      dockClockRef.current.textContent = dockText;
+    }
+  }, []);
 
   const activeGlossaryPreset = useMemo(
     () => getActiveGlossaryPreset(glossary),
@@ -661,6 +778,10 @@ export default function App() {
   }, [playbackRate, videoURL]);
 
   useEffect(() => {
+    syncTimeDom(currentTimeRef.current, duration);
+  }, [duration, videoURL, syncTimeDom]);
+
+  useEffect(() => {
     let disposed = false;
     void getLatestDraftCheckpoint().then(draft => {
       if (disposed || !draft || fileStateRef.current) return;
@@ -674,9 +795,22 @@ export default function App() {
 
   useEffect(() => {
     return () => {
-      if (tapTimerRef.current !== null) window.clearTimeout(tapTimerRef.current);
-      if (seekHudTimerRef.current !== null) window.clearTimeout(seekHudTimerRef.current);
-      if (draftEditTimerRef.current !== null) window.clearTimeout(draftEditTimerRef.current);
+      if (fsHideTimerRef.current !== null) {
+        window.clearTimeout(fsHideTimerRef.current);
+        fsHideTimerRef.current = null;
+      }
+      if (tapTimerRef.current !== null) {
+        window.clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
+      }
+      if (seekHudTimerRef.current !== null) {
+        window.clearTimeout(seekHudTimerRef.current);
+        seekHudTimerRef.current = null;
+      }
+      if (draftEditTimerRef.current !== null) {
+        window.clearTimeout(draftEditTimerRef.current);
+        draftEditTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -771,6 +905,8 @@ export default function App() {
 
   const isProcessing = processing.stage !== 'idle';
   const ready = Boolean(file && videoURL && duration > 0);
+  isProcessingRef.current = isProcessing;
+  readyRef.current = ready;
   const selectedDuration = Math.max(0, range.end - range.start);
   const canProcess = ready && selectedDuration > 0 && !isProcessing;
 
@@ -798,6 +934,7 @@ export default function App() {
     () => cues.filter(cue => !cue.filteredOut),
     [cues],
   );
+  activeCuesRef.current = activeCues;
 
   const translatedCount = useMemo(
     () => activeCues.filter(cue => cue.th.trim()).length,
@@ -822,31 +959,8 @@ export default function App() {
   ], [states]);
 
   const currentCue = useMemo(() => {
-    if (activeCues.length === 0) return undefined;
-
-    let low = 0;
-    let high = activeCues.length - 1;
-    let candidate = -1;
-
-    while (low <= high) {
-      const middle = Math.floor((low + high) / 2);
-
-      if (activeCues[middle].start <= currentTime) {
-        candidate = middle;
-        low = middle + 1;
-      } else {
-        high = middle - 1;
-      }
-    }
-
-    if (
-      candidate >= 0 &&
-      currentTime < activeCues[candidate].end
-    ) {
-      return activeCues[candidate];
-    }
-
-    return undefined;
+    const index = findActiveCueIndex(activeCues, currentTime);
+    return index >= 0 ? activeCues[index] : undefined;
   }, [activeCues, currentTime]);
 
   const visibleCues = useMemo(() => {
@@ -878,6 +992,7 @@ export default function App() {
   );
 
   const currentCueId = currentCue?.id;
+  activeCueIdRef.current = currentCueId;
 
   const exportCues = useMemo(() => {
     const offset = relativeTime ? transcriptRange?.start ?? 0 : 0;
@@ -895,11 +1010,19 @@ export default function App() {
   );
 
   const replaceVideoSource = useCallback((nextFile: File) => {
+    // Purge WebKit media decoder buffers before revoking old Blob URL.
+    releaseVideoElement(videoRef.current);
+
     const prevUrl = videoUrlRef.current;
     if (prevUrl) {
       URL.revokeObjectURL(prevUrl);
       videoUrlRef.current = '';
     }
+
+    currentTimeRef.current = 0;
+    lastDisplaySecRef.current = -1;
+    lastUiSyncAtRef.current = 0;
+    activeCueIdRef.current = undefined;
 
     const nextUrl = URL.createObjectURL(nextFile);
     videoUrlRef.current = nextUrl;
@@ -1015,6 +1138,7 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      releaseVideoElement(videoRef.current);
       if (videoUrlRef.current) {
         URL.revokeObjectURL(videoUrlRef.current);
         videoUrlRef.current = '';
@@ -1080,33 +1204,63 @@ export default function App() {
     };
   }, [isProcessing]);
 
-  const syncPlayback = useCallback(() => {
+  const syncPlayback = useCallback((forceState = false) => {
     const video = videoRef.current;
 
     if (!video) return;
 
-    // Keep the playhead on the browser's frame clock without rendering a list per frame.
-    if (playheadRef.current && Number.isFinite(video.duration) && video.duration > 0) {
-      const ratio = Math.min(1, Math.max(0, video.currentTime / video.duration));
-      playheadRef.current.style.transform = `translateX(${ratio * 100}%)`;
-    }
+    const rawTime = Number.isFinite(video.currentTime)
+      ? Math.max(0, video.currentTime)
+      : 0;
+    const dur =
+      Number.isFinite(video.duration) && video.duration > 0
+        ? video.duration
+        : durationRef.current;
 
     const previewEnd = previewEndRef.current;
 
-    if (previewEnd !== null && video.currentTime >= previewEnd) {
+    if (previewEnd !== null && rawTime >= previewEnd) {
       previewEndRef.current = null;
       video.pause();
       video.currentTime = previewEnd;
+      currentTimeRef.current = previewEnd;
+      syncTimeDom(previewEnd, dur);
+      lastDisplaySecRef.current = Math.floor(previewEnd);
+      lastUiSyncAtRef.current = performance.now();
+      const idx = findActiveCueIndex(activeCuesRef.current, previewEnd);
+      activeCueIdRef.current = idx >= 0 ? activeCuesRef.current[idx].id : undefined;
       setCurrentTime(previewEnd);
       persistPlaybackPosition(true);
       return;
     }
 
-    setCurrentTime(Math.floor(video.currentTime * 30) / 30);
+    // Update playhead, scrubber, and clock text directly via DOM refs at 60fps without re-rendering App.
+    currentTimeRef.current = rawTime;
+    syncTimeDom(rawTime, dur);
+
+    // Trigger React state update immediately when active subtitle changes (via Binary Search),
+    // or throttle clock sync to displayed-second changes (>= 250ms) / explicit seek & pause.
+    const nextIdx = findActiveCueIndex(activeCuesRef.current, rawTime);
+    const nextCueId = nextIdx >= 0 ? activeCuesRef.current[nextIdx].id : undefined;
+    const cueChanged = nextCueId !== activeCueIdRef.current;
+    const displaySec = Math.floor(rawTime);
+    const now = performance.now();
+
+    if (
+      forceState ||
+      cueChanged ||
+      (displaySec !== lastDisplaySecRef.current && now - lastUiSyncAtRef.current >= 250)
+    ) {
+      activeCueIdRef.current = nextCueId;
+      lastDisplaySecRef.current = displaySec;
+      lastUiSyncAtRef.current = now;
+      setCurrentTime(rawTime);
+    }
+
     if (!video.paused) {
       persistPlaybackPosition(false);
     }
-  }, [persistPlaybackPosition]);
+  }, [persistPlaybackPosition, syncTimeDom]);
 
   useEffect(() => {
     if (!playing) return;
@@ -1114,7 +1268,7 @@ export default function App() {
     let frame = 0;
 
     function tick() {
-      syncPlayback();
+      syncPlayback(false);
 
       if (videoRef.current && !videoRef.current.paused) {
         frame = requestAnimationFrame(tick);
@@ -1129,7 +1283,7 @@ export default function App() {
   useEffect(() => {
     if (tab !== 'cues' || !followPlayback || currentCueId === undefined) return;
 
-    const index = visibleCues.findIndex(cue => cue.id === currentCueId);
+    const index = findCueIndexById(visibleCues, currentCueId);
 
     if (index < 0) return;
 
@@ -1520,6 +1674,8 @@ export default function App() {
       setTunerOpen(false);
       replaceVideoSource(loadedFile);
       setDuration(item.duration);
+      currentTimeRef.current = item.lastPosition;
+      lastDisplaySecRef.current = Math.floor(item.lastPosition);
       setCurrentTime(item.lastPosition);
       setPlaying(false);
       setRange({ start: 0, end: item.duration });
@@ -1614,11 +1770,10 @@ export default function App() {
     if (pending !== null && Number.isFinite(pending) && pending > 0 && pending < video.duration) {
       const restored = Math.max(0, Math.min(pending, Math.max(0, video.duration - 0.05)));
       video.currentTime = restored;
+      currentTimeRef.current = restored;
+      lastDisplaySecRef.current = Math.floor(restored);
+      syncTimeDom(restored, video.duration);
       setCurrentTime(restored);
-      if (playheadRef.current) {
-        const ratio = Math.min(1, Math.max(0, restored / video.duration));
-        playheadRef.current.style.transform = `translateX(${ratio * 100}%)`;
-      }
       if (activeLibraryIdRef.current) {
         lastSavedPositionRef.current = {
           id: activeLibraryIdRef.current,
@@ -1627,36 +1782,31 @@ export default function App() {
         };
       }
     } else {
+      currentTimeRef.current = 0;
+      lastDisplaySecRef.current = 0;
+      syncTimeDom(0, video.duration);
       setCurrentTime(0);
-      if (playheadRef.current) {
-        playheadRef.current.style.transform = 'translateX(0%)';
-      }
     }
   }
 
-  function seekTo(seconds: number) {
+  const seekTo = useCallback((seconds: number) => {
     const video = videoRef.current;
+    const dur = durationRef.current;
 
-    if (!video || !ready || !Number.isFinite(seconds)) return;
+    if (!video || !readyRef.current || !Number.isFinite(seconds)) return;
 
-    const nextTime = Math.max(0, Math.min(duration, seconds));
+    const nextTime = Math.max(0, Math.min(dur, seconds));
 
     previewEndRef.current = null;
     video.currentTime = nextTime;
+    currentTimeRef.current = nextTime;
+    lastDisplaySecRef.current = Math.floor(nextTime);
+    lastUiSyncAtRef.current = performance.now();
+    const idx = findActiveCueIndex(activeCuesRef.current, nextTime);
+    activeCueIdRef.current = idx >= 0 ? activeCuesRef.current[idx].id : undefined;
+    syncTimeDom(nextTime, dur);
     setCurrentTime(nextTime);
-  }
-
-  function formatPlayerClock(seconds: number): string {
-    if (!Number.isFinite(seconds) || seconds <= 0) return '00:00';
-    const total = Math.floor(seconds);
-    const hours = Math.floor(total / 3600);
-    const minutes = Math.floor(total / 60) % 60;
-    const secs = total % 60;
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return hours > 0
-      ? `${hours}:${pad(minutes)}:${pad(secs)}`
-      : `${pad(minutes)}:${pad(secs)}`;
-  }
+  }, [syncTimeDom]);
 
   async function togglePlayback() {
     const video = videoRef.current;
@@ -1879,7 +2029,7 @@ export default function App() {
     setTrimmedVideo(null);
   }
 
-  async function playSelection(start: number, end: number) {
+  const playSelection = useCallback(async (start: number, end: number) => {
     const video = videoRef.current;
 
     if (!video || end <= start) return;
@@ -1887,6 +2037,12 @@ export default function App() {
     try {
       video.currentTime = start;
       previewEndRef.current = end;
+      currentTimeRef.current = start;
+      lastDisplaySecRef.current = Math.floor(start);
+      lastUiSyncAtRef.current = performance.now();
+      const idx = findActiveCueIndex(activeCuesRef.current, start);
+      activeCueIdRef.current = idx >= 0 ? activeCuesRef.current[idx].id : undefined;
+      syncTimeDom(start, durationRef.current);
       setCurrentTime(start);
 
       await video.play();
@@ -1897,7 +2053,7 @@ export default function App() {
         notify('error', 'ไม่สามารถเล่นวิดีโอได้ใน Safari');
       }
     }
-  }
+  }, [syncTimeDom]);
 
   function cancelProcessing() {
     const controller = abortRef.current;
@@ -2580,25 +2736,27 @@ export default function App() {
     );
   }
 
-  function editCue(id: number, field: 'zh' | 'th', value: string) {
-    if (isProcessing) return;
+  const editCue = useCallback((id: number, field: 'zh' | 'th', value: string) => {
+    if (isProcessingRef.current) return;
 
     setCues(previous => {
       const next = previous.map(cue =>
         cue.id === id ? { ...cue, [field]: value } : cue,
       );
-      if (file) {
+      const currentFile = fileStateRef.current;
+      if (currentFile) {
         if (draftEditTimerRef.current !== null) {
           window.clearTimeout(draftEditTimerRef.current);
         }
-        const currentFile = file;
-        const currentRange = { ...range };
-        const currentTranscriptRange = transcriptRange ? { ...transcriptRange } : null;
+        const currentRange = { ...rangeRef.current };
+        const currentTranscriptRange = transcriptRangeRef.current
+          ? { ...transcriptRangeRef.current }
+          : null;
         const currentLibId = activeLibraryIdRef.current;
-        const currentBatchStates = { ...batchStates };
+        const currentBatchStates = { ...batchStatesRef.current };
         draftEditTimerRef.current = window.setTimeout(() => {
           draftEditTimerRef.current = null;
-          persistDraftSnapshot(
+          void persistDraftSnapshot(
             currentFile,
             next,
             currentBatchStates,
@@ -2610,19 +2768,31 @@ export default function App() {
       }
       return next;
     });
-  }
+  }, [persistDraftSnapshot]);
 
-  function reapplyFilter() {
-    const next = applyHallucinationFilter(cues, settings);
+  const reapplyFilter = useCallback(() => {
+    const currentCues = cuesRef.current;
+    const next = applyHallucinationFilter(currentCues, settingsRef.current);
 
     if (
-      next.some((cue, index) => cue.filteredOut !== cues[index].filteredOut)
+      next.some((cue, index) => cue.filteredOut !== currentCues[index].filteredOut)
     ) {
       setBatchStates({});
     }
 
     setCues(next);
-  }
+  }, []);
+
+  const handleFocusZh = useCallback(() => {
+    setFollowPlayback(false);
+  }, []);
+
+  const handleFocusTh = useCallback(() => {
+    setFollowPlayback(false);
+    if (onlyUntranslatedRef.current) {
+      setOnlyUntranslated(false);
+    }
+  }, []);
 
   function changePage(next: number) {
     setFollowPlayback(false);
@@ -2707,50 +2877,42 @@ export default function App() {
     { value: 'export', label: 'ส่งออก', icon: Download },
   ];
 
-  // Playback updates the clock independently of the editor rows.
-  const cueRows = useMemo(() => pageCues.map(cue => (
-    <article key={cue.id} data-cue-id={cue.id} className="cue-row"
-      data-current={cue.id === currentCueId} data-filtered={!!cue.filteredOut}>
-      <div className="cue-heading">
-        <button className="cue-time" type="button" disabled={!ready} onClick={() => seekTo(cue.start)}>
-          <span>#{cue.id}</span>
-          {formatDisplayTime(cue.start)} <ArrowRight size={13} /> {formatDisplayTime(cue.end)}
-        </button>
-        <button type="button" className="listen" aria-label={`เล่นบรรทัดที่ ${cue.id}`}
-          disabled={!ready} onClick={() => void playSelection(cue.start, cue.end)}>
-          <Play size={14} fill="currentColor" />
-        </button>
-      </div>
-      {cue.filteredOut && (
-        <p className="warning">
-          {FILTER_REASONS[cue.filterReason ?? ''] ?? cue.filterReason ?? 'ถูกกรองออก'}
-        </p>
-      )}
-      <label className="cue-editor">
-        <span>ZH</span>
-        <textarea lang="zh" rows={2} spellCheck={false} aria-label={`ภาษาจีน บรรทัดที่ ${cue.id}`}
-          value={cue.zh} disabled={isProcessing}
-          onFocus={() => setFollowPlayback(false)}
-          onChange={event => editCue(cue.id, 'zh', event.target.value)}
-          onBlur={reapplyFilter} />
-      </label>
-      <label className="cue-editor thai">
-        <span>TH</span>
-        <textarea lang="th" rows={2} placeholder="คำแปลภาษาไทย" aria-label={`ภาษาไทย บรรทัดที่ ${cue.id}`}
-          value={cue.th} disabled={isProcessing}
-          onFocus={() => {
-            setFollowPlayback(false);
-            if (onlyUntranslated) setOnlyUntranslated(false);
-          }}
-          onChange={event => editCue(cue.id, 'th', event.target.value)} />
-      </label>
-      <div className="confidence">
-        {typeof cue.noSpeechProb === 'number' && <span>No speech {(cue.noSpeechProb * 100).toFixed(1)}%</span>}
-        {typeof cue.avgLogprob === 'number' && <span>Avg logprob {cue.avgLogprob.toFixed(3)}</span>}
-        {cue.th.trim() && <span className="success"><CheckCircle2 size={13} /> แปลแล้ว</span>}
-      </div>
-    </article>
-  )), [pageCues, currentCueId, ready, duration, isProcessing, onlyUntranslated, cues, settings]);
+  // Playback updates the clock independently of the memoized editor rows.
+  const cueRows = useMemo(
+    () =>
+      pageCues.map(cue => (
+        <SubtitleRow
+          key={cue.id}
+          cue={cue}
+          isCurrent={cue.id === currentCueId}
+          ready={ready}
+          isProcessing={isProcessing}
+          filterReasonLabel={
+            cue.filterReason
+              ? FILTER_REASONS[cue.filterReason] ?? cue.filterReason
+              : undefined
+          }
+          onSeek={seekTo}
+          onPlaySelection={playSelection}
+          onEditCue={editCue}
+          onFocusZh={handleFocusZh}
+          onFocusTh={handleFocusTh}
+          onBlurZh={reapplyFilter}
+        />
+      )),
+    [
+      pageCues,
+      currentCueId,
+      ready,
+      isProcessing,
+      seekTo,
+      playSelection,
+      editCue,
+      handleFocusZh,
+      handleFocusTh,
+      reapplyFilter,
+    ],
+  );
 
   const batchRows = useMemo(() => states.map(state => {
     const batch = batches[state.batchIndex];
@@ -2993,9 +3155,9 @@ export default function App() {
                   <video key={videoURL} ref={videoRef} src={videoURL} playsInline muted={muted} preload="metadata"
                     onClick={handleVideoTap}
                     onVolumeChange={event => setMuted(event.currentTarget.muted || event.currentTarget.volume === 0)}
-                    onLoadedMetadata={handleMetadata} onTimeUpdate={syncPlayback}
+                    onLoadedMetadata={handleMetadata} onTimeUpdate={() => syncPlayback(false)}
                     onSeeked={() => {
-                      syncPlayback();
+                      syncPlayback(true);
                       if (videoRef.current?.paused) {
                         persistPlaybackPosition(true);
                       }
@@ -3004,7 +3166,7 @@ export default function App() {
                     onPause={() => {
                       setPlaying(false);
                       previewEndRef.current = null;
-                      syncPlayback();
+                      syncPlayback(true);
                       persistPlaybackPosition(true);
                     }}
                     onEnded={() => {
@@ -3241,17 +3403,15 @@ export default function App() {
                   {playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}
                 </button>
                 <input
+                  ref={scrubberRef}
                   type="range"
                   className="player-scrubber"
                   aria-label="ตำแหน่งเวลาวิดีโอ"
                   min={0}
                   max={duration || 0}
                   step={0.05}
-                  value={Math.min(currentTime, duration || 0)}
+                  defaultValue={0}
                   disabled={!ready}
-                  style={{
-                    '--scrub-progress': `${duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0}%`,
-                  } as CSSProperties}
                   onPointerDown={() => {
                     setScrubbing(true);
                     if (isFullscreen) revealFsControls();
@@ -3277,7 +3437,7 @@ export default function App() {
                   onBlur={() => setScrubbing(false)}
                 />
                 <span className="player-time">
-                  <span>{formatPlayerClock(currentTime)}</span> / {formatPlayerClock(duration)}
+                  <span ref={playerClockRef}>{formatPlayerClock(currentTime)}</span> / {formatPlayerClock(duration)}
                 </span>
                 <button
                   type="button"
@@ -3404,7 +3564,7 @@ export default function App() {
             <div className="dock-header">
               <h2><Scissors size={19} />ตัดคลิป</h2>
               <div className="playback-clock">
-                <span>{formatDisplayTime(currentTime)}</span> / {formatDisplayTime(duration)}
+                <span ref={dockClockRef}>{formatDisplayTime(currentTime)}</span> / {formatDisplayTime(duration)}
               </div>
               <button type="button" className="glass-btn preview-btn" disabled={!canProcess}
                 onClick={() => void playSelection(range.start, range.end)}>
@@ -3726,33 +3886,45 @@ export default function App() {
       </footer>
       </div>
 
-      <LibraryModal
-        isOpen={libraryOpen}
-        onClose={() => setLibraryOpen(false)}
-        items={libraryItems}
-        summary={librarySummary}
-        activeLibraryId={activeLibraryId}
-        loading={libraryLoading}
-        loadError={libraryError}
-        recovering={recoveringLibrary}
-        openingId={openingLibraryId}
-        deletingId={deletingLibraryId}
-        disabled={isProcessing || savingLibrary}
-        onOpenItem={handleOpenLibraryItem}
-        onRenameItem={handleRenameLibraryItem}
-        onDeleteItem={handleDeleteLibraryItem}
-        onRecoverOrphans={handleRecoverLibraryOrphans}
-      />
+      <Suspense fallback={null}>
+        {libraryOpen && (
+          <LibraryModal
+            isOpen={libraryOpen}
+            onClose={() => setLibraryOpen(false)}
+            items={libraryItems}
+            summary={librarySummary}
+            activeLibraryId={activeLibraryId}
+            loading={libraryLoading}
+            loadError={libraryError}
+            recovering={recoveringLibrary}
+            openingId={openingLibraryId}
+            deletingId={deletingLibraryId}
+            disabled={isProcessing || savingLibrary}
+            onOpenItem={handleOpenLibraryItem}
+            onRenameItem={handleRenameLibraryItem}
+            onDeleteItem={handleDeleteLibraryItem}
+            onRecoverOrphans={handleRecoverLibraryOrphans}
+          />
+        )}
 
-      <GlossaryModal
-        isOpen={glossaryOpen}
-        store={glossary}
-        onClose={() => setGlossaryOpen(false)}
-        onSave={commitGlossary}
-      />
+        {glossaryOpen && (
+          <GlossaryModal
+            isOpen={glossaryOpen}
+            store={glossary}
+            onClose={() => setGlossaryOpen(false)}
+            onSave={commitGlossary}
+          />
+        )}
 
-      <SettingsModal isOpen={settingsOpen} settings={settings}
-        onClose={() => setSettingsOpen(false)} onSave={commitSettings} />
+        {settingsOpen && (
+          <SettingsModal
+            isOpen={settingsOpen}
+            settings={settings}
+            onClose={() => setSettingsOpen(false)}
+            onSave={commitSettings}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

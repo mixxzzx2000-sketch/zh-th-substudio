@@ -1,0 +1,119 @@
+import { memo, type ChangeEvent } from 'react';
+import { ArrowRight, CheckCircle2, Play } from 'lucide-react';
+import type { SubtitleCue } from '../types';
+import { formatDisplayTime } from '../utils/srt';
+
+export interface SubtitleRowProps {
+  cue: SubtitleCue;
+  isCurrent: boolean;
+  ready: boolean;
+  isProcessing: boolean;
+  filterReasonLabel?: string;
+  onSeek: (seconds: number) => void;
+  onPlaySelection: (start: number, end: number) => void;
+  onEditCue: (id: number, field: 'zh' | 'th', value: string) => void;
+  onFocusZh: () => void;
+  onFocusTh: () => void;
+  onBlurZh: () => void;
+}
+
+function SubtitleRowComponent({
+  cue,
+  isCurrent,
+  ready,
+  isProcessing,
+  filterReasonLabel,
+  onSeek,
+  onPlaySelection,
+  onEditCue,
+  onFocusZh,
+  onFocusTh,
+  onBlurZh,
+}: SubtitleRowProps) {
+  function handleZhChange(event: ChangeEvent<HTMLTextAreaElement>) {
+    onEditCue(cue.id, 'zh', event.target.value);
+  }
+
+  function handleThChange(event: ChangeEvent<HTMLTextAreaElement>) {
+    onEditCue(cue.id, 'th', event.target.value);
+  }
+
+  return (
+    <article
+      data-cue-id={cue.id}
+      className="cue-row"
+      data-current={isCurrent}
+      data-filtered={Boolean(cue.filteredOut)}
+    >
+      <div className="cue-heading">
+        <button
+          className="cue-time"
+          type="button"
+          disabled={!ready}
+          onClick={() => onSeek(cue.start)}
+        >
+          <span>#{cue.id}</span>
+          {formatDisplayTime(cue.start)} <ArrowRight size={13} /> {formatDisplayTime(cue.end)}
+        </button>
+        <button
+          type="button"
+          className="listen"
+          aria-label={`เล่นบรรทัดที่ ${cue.id}`}
+          disabled={!ready}
+          onClick={() => onPlaySelection(cue.start, cue.end)}
+        >
+          <Play size={14} fill="currentColor" />
+        </button>
+      </div>
+      {cue.filteredOut && (
+        <p className="warning">
+          {filterReasonLabel ?? cue.filterReason ?? 'ถูกกรองออก'}
+        </p>
+      )}
+      <label className="cue-editor">
+        <span>ZH</span>
+        <textarea
+          lang="zh"
+          rows={2}
+          spellCheck={false}
+          aria-label={`ภาษาจีน บรรทัดที่ ${cue.id}`}
+          value={cue.zh}
+          disabled={isProcessing}
+          onFocus={onFocusZh}
+          onChange={handleZhChange}
+          onBlur={onBlurZh}
+        />
+      </label>
+      <label className="cue-editor thai">
+        <span>TH</span>
+        <textarea
+          lang="th"
+          rows={2}
+          placeholder="คำแปลภาษาไทย"
+          aria-label={`ภาษาไทย บรรทัดที่ ${cue.id}`}
+          value={cue.th}
+          disabled={isProcessing}
+          onFocus={onFocusTh}
+          onChange={handleThChange}
+        />
+      </label>
+      <div className="confidence">
+        {typeof cue.noSpeechProb === 'number' && (
+          <span>No speech {(cue.noSpeechProb * 100).toFixed(1)}%</span>
+        )}
+        {typeof cue.avgLogprob === 'number' && (
+          <span>Avg logprob {cue.avgLogprob.toFixed(3)}</span>
+        )}
+        {cue.th.trim() && (
+          <span className="success">
+            <CheckCircle2 size={13} /> แปลแล้ว
+          </span>
+        )}
+      </div>
+    </article>
+  );
+}
+
+const SubtitleRow = memo(SubtitleRowComponent);
+
+export default SubtitleRow;
