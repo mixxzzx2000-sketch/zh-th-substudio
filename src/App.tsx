@@ -25,7 +25,9 @@ import {
   Library,
   Loader2,
   Maximize,
+  Maximize2,
   Minimize,
+  Minimize2,
   Pause,
   ShieldCheck,
   SkipBack,
@@ -434,6 +436,7 @@ export default function App() {
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fsFit, setFsFit] = useState<'contain' | 'cover'>('contain');
   const [fsControlsVisible, setFsControlsVisible] = useState(true);
   const [scrubbing, setScrubbing] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -516,11 +519,18 @@ export default function App() {
   }, [isFullscreen, playing, scrubbing, clearFsHideTimer]);
 
   useEffect(() => {
+    const container = cinemaPlayerRef.current;
+
     function handleFullscreenChange() {
       const doc = document as Document & {
         webkitFullscreenElement?: Element | null;
+        webkitCurrentFullScreenElement?: Element | null;
       };
-      const nextFs = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+      const nextFs = Boolean(
+        doc.fullscreenElement ||
+          doc.webkitFullscreenElement ||
+          doc.webkitCurrentFullScreenElement,
+      );
       setIsFullscreen(nextFs);
       setFsControlsVisible(true);
       if (!nextFs) {
@@ -530,9 +540,13 @@ export default function App() {
 
     document.addEventListener('fullscreenchange', handleFullscreenChange);
     document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    container?.addEventListener('fullscreenchange', handleFullscreenChange);
+    container?.addEventListener('webkitfullscreenchange', handleFullscreenChange);
     return () => {
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
       document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
+      container?.removeEventListener('fullscreenchange', handleFullscreenChange);
+      container?.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
     };
   }, []);
 
@@ -1248,10 +1262,15 @@ export default function App() {
     }) | null;
     const doc = document as Document & {
       webkitFullscreenElement?: Element | null;
+      webkitCurrentFullScreenElement?: Element | null;
       webkitExitFullscreen?: () => Promise<void> | void;
     };
 
-    if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+    if (
+      doc.fullscreenElement ||
+      doc.webkitFullscreenElement ||
+      doc.webkitCurrentFullScreenElement
+    ) {
       try {
         if (doc.exitFullscreen) {
           await doc.exitFullscreen();
@@ -1988,7 +2007,11 @@ export default function App() {
       <main className="workspace grid grid-cols-1 lg:grid-cols-12">
         <div className="stage lg:col-span-7">
           <section ref={cinemaPlayerRef}
-            className={isFullscreen ? 'cinema is-fullscreen' : 'cinema enter'}
+            className={
+              isFullscreen
+                ? `cinema is-fullscreen${fsFit === 'cover' ? ' is-cover' : ''}`
+                : 'cinema enter'
+            }
             aria-label="วิดีโอต้นฉบับ"
             data-drag={dragging}
             data-loaded={!!videoURL}
@@ -2171,6 +2194,21 @@ export default function App() {
                 >
                   {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
                 </button>
+                {isFullscreen && (
+                  <button
+                    type="button"
+                    className={`player-btn player-btn-fit${fsFit === 'cover' ? ' is-active' : ''}`}
+                    aria-label={fsFit === 'cover' ? 'สลับเป็นพอดีจอ' : 'สลับเป็นขยายเต็มขอบ'}
+                    title={fsFit === 'cover' ? 'พอดีจอ (Contain)' : 'ขยายเต็มขอบ (Cover)'}
+                    aria-pressed={fsFit === 'cover'}
+                    onClick={() => {
+                      setFsFit(previous => (previous === 'contain' ? 'cover' : 'contain'));
+                      revealFsControls();
+                    }}
+                  >
+                    {fsFit === 'cover' ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="player-btn"
