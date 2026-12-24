@@ -583,12 +583,13 @@ button:active:not(:disabled, .drop-target), .model-picker:active,
 .cinema:-webkit-full-screen {
   position: fixed;
   inset: 0;
-  width: 100%;
-  height: 100%;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
   max-width: none;
   max-height: none;
-  margin: 0;
   padding: 0;
+  margin: 0;
   border-radius: 0;
   background: #000;
   overflow: hidden;
@@ -615,7 +616,7 @@ button:active:not(:disabled, .drop-target), .model-picker:active,
   inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: cover;
 }
 .cinema.is-fullscreen .player-controls,
 .cinema:fullscreen .player-controls,
@@ -1865,7 +1866,7 @@ select.glass-input {
 .cinema.is-fullscreen .cinema-captions,
 .cinema:fullscreen .cinema-captions,
 .cinema:-webkit-full-screen .cinema-captions {
-  bottom: clamp(18px, 4.5vh, 44px) !important;
+  bottom: clamp(44px, 8vh, 88px) !important;
   z-index: 20 !important;
 }
 .cinema.is-fullscreen .cinema-captions span,
