@@ -17,6 +17,8 @@ export interface LibraryItem {
   createdAt: number;
   updatedAt: number;
   storageBackend: StorageBackend;
+  /** Optional relative OPFS path segments from root when recovered outside default path. */
+  opfsPath?: string[];
 }
 
 export interface SaveLibraryItemInput {
@@ -38,6 +40,30 @@ export interface StorageSummary {
   quotaBytes: number | null;
   usageBytes: number | null;
   persisted: boolean | null;
+}
+
+export interface DeviceStorageEstimate {
+  quotaBytes: number | null;
+  usageBytes: number | null;
+  persisted: boolean | null;
+}
+
+export interface DiscoveredDatabaseInfo {
+  name: string;
+  version: number;
+}
+
+export interface OrphanRecoveryResult {
+  opfsSupported: boolean;
+  opfsFilesFound: number;
+  idbOrphansFound: number;
+  recoveredCount: number;
+  alreadyInLibraryCount: number;
+  recoveredItems: LibraryItem[];
+  databases: DiscoveredDatabaseInfo[];
+  usageBytes: number | null;
+  quotaBytes: number | null;
+  warnings: string[];
 }
 
 interface VideoBlobRecord {
@@ -150,6 +176,58 @@ export async function requestPersistentStorage(): Promise<boolean> {
   }
 }
 
+export async function estimateDeviceStorage(): Promise<DeviceStorageEstimate> {
+  let quotaBytes: number | null = null;
+  let usageBytes: number | null = null;
+  let persisted: boolean | null = null;
+
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage) {
+      if (typeof navigator.storage.estimate === 'function') {
+        const estimate = await navigator.storage.estimate();
+        if (typeof estimate.quota === 'number' && Number.isFinite(estimate.quota)) {
+          quotaBytes = estimate.quota;
+        }
+        if (typeof estimate.usage === 'number' && Number.isFinite(estimate.usage)) {
+          usageBytes = estimate.usage;
+        }
+      }
+      if (typeof navigator.storage.persisted === 'function') {
+        persisted = await navigator.storage.persisted();
+      }
+    }
+  } catch {
+    // StorageManager estimate/persisted may be unavailable in private browsing or older WebKit.
+  }
+
+  return { quotaBytes, usageBytes, persisted };
+}
+
+function ensureLibraryStores(db: IDBDatabase): void {
+  if (!db.objectStoreNames.contains(ITEMS_STORE)) {
+    const itemsStore = db.createObjectStore(ITEMS_STORE, { keyPath: 'id' });
+    itemsStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+  }
+
+  if (!db.objectStoreNames.contains(VIDEO_BLOBS_STORE)) {
+    db.createObjectStore(VIDEO_BLOBS_STORE, { keyPath: 'id' });
+  }
+}
+
+function attachDbLifecycleHandlers(db: IDBDatabase): IDBDatabase {
+  db.onversionchange = () => {
+    db.close();
+    dbPromise = null;
+  };
+  db.onclose = () => {
+    dbPromise = null;
+  };
+  db.onabort = () => {
+    dbPromise = null;
+  };
+  return db;
+}
+
 function openLibraryDb(): Promise<IDBDatabase> {
   if (typeof indexedDB === 'undefined') {
     return Promise.reject(
@@ -160,31 +238,80 @@ function openLibraryDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
 
   dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    const openExistingWithoutVersion = () => {
+      const fallbackReq = indexedDB.open(DB_NAME);
+
+      fallbackReq.onsuccess = () => {
+        const db = fallbackReq.result;
+        if (
+          db.objectStoreNames.contains(ITEMS_STORE) &&
+          db.objectStoreNames.contains(VIDEO_BLOBS_STORE)
+        ) {
+          resolve(attachDbLifecycleHandlers(db));
+          return;
+        }
+
+        // Never downgrade or delete stores: bump strictly above existing version only if a store is missing.
+        const nextVersion = db.version + 1;
+        db.close();
+        const upgradeReq = indexedDB.open(DB_NAME, nextVersion);
+        upgradeReq.onupgradeneeded = () => {
+          ensureLibraryStores(upgradeReq.result);
+        };
+        upgradeReq.onsuccess = () => {
+          resolve(attachDbLifecycleHandlers(upgradeReq.result));
+        };
+        upgradeReq.onerror = () => {
+          dbPromise = null;
+          reject(
+            toFriendlyStorageError(
+              upgradeReq.error,
+              'ไม่สามารถอัปเกรดฐานข้อมูลคลังวิดีโอได้อย่างปลอดภัย',
+            ),
+          );
+        };
+        upgradeReq.onblocked = () => {
+          dbPromise = null;
+          reject(
+            new Error('ฐานข้อมูลคลังวิดีโอกำลังถูกใช้งานจากแท็บอื่น กรุณาลองอีกครั้ง'),
+          );
+        };
+      };
+
+      fallbackReq.onerror = () => {
+        dbPromise = null;
+        reject(
+          toFriendlyStorageError(
+            fallbackReq.error,
+            'ไม่สามารถเปิดฐานข้อมูลคลังวิดีโอเดิมได้',
+          ),
+        );
+      };
+
+      fallbackReq.onblocked = () => {
+        dbPromise = null;
+        reject(
+          new Error('ฐานข้อมูลคลังวิดีโอกำลังถูกใช้งานจากแท็บอื่น กรุณาลองอีกครั้ง'),
+        );
+      };
+    };
+
     const request = indexedDB.open(DB_NAME, DB_VERSION);
 
     request.onupgradeneeded = () => {
-      const db = request.result;
-
-      if (!db.objectStoreNames.contains(ITEMS_STORE)) {
-        const itemsStore = db.createObjectStore(ITEMS_STORE, { keyPath: 'id' });
-        itemsStore.createIndex('updatedAt', 'updatedAt', { unique: false });
-      }
-
-      if (!db.objectStoreNames.contains(VIDEO_BLOBS_STORE)) {
-        db.createObjectStore(VIDEO_BLOBS_STORE, { keyPath: 'id' });
-      }
+      ensureLibraryStores(request.result);
     };
 
     request.onsuccess = () => {
-      const db = request.result;
-      db.onversionchange = () => {
-        db.close();
-        dbPromise = null;
-      };
-      resolve(db);
+      resolve(attachDbLifecycleHandlers(request.result));
     };
 
     request.onerror = () => {
+      if (request.error?.name === 'VersionError') {
+        openExistingWithoutVersion();
+        return;
+      }
+
       dbPromise = null;
       reject(
         toFriendlyStorageError(
@@ -203,6 +330,28 @@ function openLibraryDb(): Promise<IDBDatabase> {
   });
 
   return dbPromise;
+}
+
+/**
+ * Runs an IndexedDB operation and retries once with a fresh connection if
+ * Safari iPadOS closed the cached IDBDatabase handle in the background.
+ */
+async function withLibraryDb<T>(action: (db: IDBDatabase) => Promise<T>): Promise<T> {
+  const db = await openLibraryDb();
+  try {
+    return await action(db);
+  } catch (error) {
+    const errName =
+      error && typeof error === 'object' && 'name' in error
+        ? String((error as { name?: unknown }).name)
+        : '';
+    if (errName === 'InvalidStateError') {
+      dbPromise = null;
+      const reopened = await openLibraryDb();
+      return action(reopened);
+    }
+    throw error;
+  }
 }
 
 function runIdbRequest<T>(request: IDBRequest<T>): Promise<T> {
@@ -317,17 +466,52 @@ async function tryWriteVideoToOpfs(id: string, file: File): Promise<boolean> {
   }
 }
 
+async function getOpfsFileHandleByPath(
+  pathSegments: string[],
+): Promise<FileSystemFileHandle | null> {
+  if (pathSegments.length === 0) return null;
+  try {
+    if (
+      typeof navigator === 'undefined' ||
+      typeof navigator.storage?.getDirectory !== 'function'
+    ) {
+      return null;
+    }
+
+    let dir = await navigator.storage.getDirectory();
+    for (let i = 0; i < pathSegments.length - 1; i++) {
+      dir = await dir.getDirectoryHandle(pathSegments[i], { create: false });
+    }
+    return await dir.getFileHandle(pathSegments[pathSegments.length - 1], {
+      create: false,
+    });
+  } catch {
+    return null;
+  }
+}
+
 async function readVideoFromOpfs(
   id: string,
   fileName: string,
   mimeType: string,
   lastModified: number,
+  opfsPath?: string[],
 ): Promise<File | null> {
-  const dir = await getOpfsVideoDirectory(false);
-  if (!dir) return null;
-
   try {
-    const handle = await dir.getFileHandle(opfsFileName(id), { create: false });
+    let handle: FileSystemFileHandle | null = null;
+    if (opfsPath && opfsPath.length > 0) {
+      handle = await getOpfsFileHandleByPath(opfsPath);
+    }
+    if (!handle) {
+      const dir = await getOpfsVideoDirectory(false);
+      if (dir) {
+        handle = await dir
+          .getFileHandle(opfsFileName(id), { create: false })
+          .catch(() => null);
+      }
+    }
+    if (!handle) return null;
+
     const storedFile = await handle.getFile();
 
     return new File([storedFile], fileName, {
@@ -339,7 +523,25 @@ async function readVideoFromOpfs(
   }
 }
 
-async function removeVideoFromOpfs(id: string): Promise<void> {
+async function removeVideoFromOpfs(id: string, opfsPath?: string[]): Promise<void> {
+  if (opfsPath && opfsPath.length > 0) {
+    try {
+      if (
+        typeof navigator !== 'undefined' &&
+        typeof navigator.storage?.getDirectory === 'function'
+      ) {
+        let dir = await navigator.storage.getDirectory();
+        for (let i = 0; i < opfsPath.length - 1; i++) {
+          dir = await dir.getDirectoryHandle(opfsPath[i], { create: false });
+        }
+        await dir.removeEntry(opfsPath[opfsPath.length - 1]);
+        return;
+      }
+    } catch {
+      // Fall through to default managed directory check.
+    }
+  }
+
   const dir = await getOpfsVideoDirectory(false);
   if (!dir) return;
 
@@ -351,21 +553,22 @@ async function removeVideoFromOpfs(id: string): Promise<void> {
 }
 
 async function writeVideoToIdb(id: string, file: File, updatedAt: number): Promise<void> {
-  const db = await openLibraryDb();
-  const tx = db.transaction(VIDEO_BLOBS_STORE, 'readwrite');
-  const store = tx.objectStore(VIDEO_BLOBS_STORE);
+  await withLibraryDb(async db => {
+    const tx = db.transaction(VIDEO_BLOBS_STORE, 'readwrite');
+    const store = tx.objectStore(VIDEO_BLOBS_STORE);
 
-  const record: VideoBlobRecord = {
-    id,
-    blob: file,
-    fileName: file.name,
-    mimeType: file.type || 'video/mp4',
-    size: file.size,
-    updatedAt,
-  };
+    const record: VideoBlobRecord = {
+      id,
+      blob: file,
+      fileName: file.name,
+      mimeType: file.type || 'video/mp4',
+      size: file.size,
+      updatedAt,
+    };
 
-  store.put(record);
-  await waitTransaction(tx);
+    store.put(record);
+    await waitTransaction(tx);
+  });
 }
 
 async function readVideoFromIdb(
@@ -374,40 +577,44 @@ async function readVideoFromIdb(
   fallbackMimeType: string,
   fallbackModified: number,
 ): Promise<File | null> {
-  const db = await openLibraryDb();
-  const tx = db.transaction(VIDEO_BLOBS_STORE, 'readonly');
-  const record = await runIdbRequest<VideoBlobRecord | undefined>(
-    tx.objectStore(VIDEO_BLOBS_STORE).get(id),
-  );
+  return withLibraryDb(async db => {
+    const tx = db.transaction(VIDEO_BLOBS_STORE, 'readonly');
+    const record = await runIdbRequest<VideoBlobRecord | undefined>(
+      tx.objectStore(VIDEO_BLOBS_STORE).get(id),
+    );
 
-  if (!record?.blob) return null;
+    if (!record?.blob) return null;
 
-  return new File([record.blob], fallbackFileName || record.fileName, {
-    type: fallbackMimeType || record.mimeType || record.blob.type || 'video/mp4',
-    lastModified: record.updatedAt || fallbackModified,
+    return new File([record.blob], fallbackFileName || record.fileName, {
+      type: fallbackMimeType || record.mimeType || record.blob.type || 'video/mp4',
+      lastModified: record.updatedAt || fallbackModified,
+    });
   });
 }
 
 async function removeVideoFromIdb(id: string): Promise<void> {
-  const db = await openLibraryDb();
-  const tx = db.transaction(VIDEO_BLOBS_STORE, 'readwrite');
-  tx.objectStore(VIDEO_BLOBS_STORE).delete(id);
-  await waitTransaction(tx);
+  await withLibraryDb(async db => {
+    const tx = db.transaction(VIDEO_BLOBS_STORE, 'readwrite');
+    tx.objectStore(VIDEO_BLOBS_STORE).delete(id);
+    await waitTransaction(tx);
+  });
 }
 
 async function getItemById(id: string): Promise<LibraryItem | undefined> {
-  const db = await openLibraryDb();
-  const tx = db.transaction(ITEMS_STORE, 'readonly');
-  return runIdbRequest<LibraryItem | undefined>(
-    tx.objectStore(ITEMS_STORE).get(id),
-  );
+  return withLibraryDb(async db => {
+    const tx = db.transaction(ITEMS_STORE, 'readonly');
+    return runIdbRequest<LibraryItem | undefined>(
+      tx.objectStore(ITEMS_STORE).get(id),
+    );
+  });
 }
 
 async function putItem(item: LibraryItem): Promise<void> {
-  const db = await openLibraryDb();
-  const tx = db.transaction(ITEMS_STORE, 'readwrite');
-  tx.objectStore(ITEMS_STORE).put(item);
-  await waitTransaction(tx);
+  await withLibraryDb(async db => {
+    const tx = db.transaction(ITEMS_STORE, 'readwrite');
+    tx.objectStore(ITEMS_STORE).put(item);
+    await waitTransaction(tx);
+  });
 }
 
 export function captureVideoThumbnail(
@@ -452,13 +659,14 @@ export function formatLibrarySize(bytes: number): string {
 }
 
 export async function listLibraryItems(): Promise<LibraryItem[]> {
-  const db = await openLibraryDb();
-  const tx = db.transaction(ITEMS_STORE, 'readonly');
-  const items = await runIdbRequest<LibraryItem[]>(
-    tx.objectStore(ITEMS_STORE).getAll(),
-  );
+  return withLibraryDb(async db => {
+    const tx = db.transaction(ITEMS_STORE, 'readonly');
+    const items = await runIdbRequest<LibraryItem[]>(
+      tx.objectStore(ITEMS_STORE).getAll(),
+    );
 
-  return [...items].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    return [...items].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  });
 }
 
 export async function saveLibraryItem(
@@ -535,7 +743,7 @@ export async function saveLibraryItem(
     storageBackend = 'idb';
     await writeVideoToIdb(id, file, now);
     if (existing?.storageBackend === 'opfs') {
-      await removeVideoFromOpfs(id).catch(() => undefined);
+      await removeVideoFromOpfs(id, existing.opfsPath).catch(() => undefined);
     }
   }
 
@@ -585,6 +793,7 @@ export async function loadLibraryVideoFile(id: string): Promise<File> {
       item.fileName,
       item.mimeType,
       item.updatedAt,
+      item.opfsPath,
     );
     if (opfsFile) return opfsFile;
 
@@ -610,6 +819,7 @@ export async function loadLibraryVideoFile(id: string): Promise<File> {
       item.fileName,
       item.mimeType,
       item.updatedAt,
+      item.opfsPath,
     );
     if (fallbackOpfs) return fallbackOpfs;
   }
@@ -625,66 +835,75 @@ export async function updateLastPosition(
 ): Promise<void> {
   if (!id || !Number.isFinite(lastPosition)) return;
 
-  const db = await openLibraryDb();
+  await withLibraryDb(
+    db =>
+      new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(ITEMS_STORE, 'readwrite');
+        const store = tx.objectStore(ITEMS_STORE);
+        const getReq = store.get(id);
 
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(ITEMS_STORE, 'readwrite');
-    const store = tx.objectStore(ITEMS_STORE);
-    const getReq = store.get(id);
+        getReq.onsuccess = () => {
+          const existing = getReq.result as LibraryItem | undefined;
+          if (!existing) return;
 
-    getReq.onsuccess = () => {
-      const existing = getReq.result as LibraryItem | undefined;
-      if (!existing) return;
+          const clamped = clampPosition(lastPosition, existing.duration);
+          if (Math.abs(existing.lastPosition - clamped) < 0.2) return;
 
-      const clamped = clampPosition(lastPosition, existing.duration);
-      if (Math.abs(existing.lastPosition - clamped) < 0.2) return;
+          store.put({
+            ...existing,
+            lastPosition: clamped,
+          });
+        };
 
-      store.put({
-        ...existing,
-        lastPosition: clamped,
-      });
-    };
+        getReq.onerror = () =>
+          reject(
+            toFriendlyStorageError(
+              getReq.error,
+              'ไม่สามารถอ่านข้อมูลเรื่องนี้เพื่อบันทึกตำแหน่งเวลาได้',
+            ),
+          );
 
-    getReq.onerror = () =>
-      reject(
-        toFriendlyStorageError(
-          getReq.error,
-          'ไม่สามารถอ่านข้อมูลเรื่องนี้เพื่อบันทึกตำแหน่งเวลาได้',
-        ),
-      );
-
-    tx.oncomplete = () => resolve();
-    tx.onerror = () =>
-      reject(
-        toFriendlyStorageError(
-          tx.error,
-          'บันทึกตำแหน่งการเล่นไม่สำเร็จ',
-        ),
-      );
-    tx.onabort = () =>
-      reject(
-        toFriendlyStorageError(
-          tx.error,
-          'การบันทึกตำแหน่งการเล่นถูกยกเลิก',
-        ),
-      );
-  });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () =>
+          reject(
+            toFriendlyStorageError(
+              tx.error,
+              'บันทึกตำแหน่งการเล่นไม่สำเร็จ',
+            ),
+          );
+        tx.onabort = () =>
+          reject(
+            toFriendlyStorageError(
+              tx.error,
+              'การบันทึกตำแหน่งการเล่นถูกยกเลิก',
+            ),
+          );
+      }),
+  );
 }
 
 export async function deleteLibraryItem(id: string): Promise<void> {
-  const db = await openLibraryDb();
-  const tx = db.transaction([ITEMS_STORE, VIDEO_BLOBS_STORE], 'readwrite');
-  tx.objectStore(ITEMS_STORE).delete(id);
-  tx.objectStore(VIDEO_BLOBS_STORE).delete(id);
+  const existing = await getItemById(id).catch(() => undefined);
 
-  await Promise.all([
-    waitTransaction(tx),
-    removeVideoFromOpfs(id),
-  ]);
+  await withLibraryDb(async db => {
+    const tx = db.transaction([ITEMS_STORE, VIDEO_BLOBS_STORE], 'readwrite');
+    tx.objectStore(ITEMS_STORE).delete(id);
+    tx.objectStore(VIDEO_BLOBS_STORE).delete(id);
+
+    await Promise.all([
+      waitTransaction(tx),
+      removeVideoFromOpfs(id, existing?.opfsPath),
+    ]);
+  });
 }
 
-export async function getStorageSummary(): Promise<StorageSummary> {
-  const items = await listLibraryItems();
+export async function getStorageSummary(
+  preloadedItems?: LibraryItem[],
+): Promise<StorageSummary> {
+  const [items, device] = await Promise.all([
+    preloadedItems ? Promise.resolve(preloadedItems) : listLibraryItems(),
+    estimateDeviceStorage(),
+  ]);
 
   let totalBytes = 0;
   let opfsCount = 0;
@@ -701,36 +920,334 @@ export async function getStorageSummary(): Promise<StorageSummary> {
     }
   }
 
-  let quotaBytes: number | null = null;
-  let usageBytes: number | null = null;
-  let persisted: boolean | null = null;
-
-  try {
-    if (typeof navigator !== 'undefined' && navigator.storage) {
-      if (typeof navigator.storage.estimate === 'function') {
-        const estimate = await navigator.storage.estimate();
-        if (typeof estimate.quota === 'number' && Number.isFinite(estimate.quota)) {
-          quotaBytes = estimate.quota;
-        }
-        if (typeof estimate.usage === 'number' && Number.isFinite(estimate.usage)) {
-          usageBytes = estimate.usage;
-        }
-      }
-      if (typeof navigator.storage.persisted === 'function') {
-        persisted = await navigator.storage.persisted();
-      }
-    }
-  } catch {
-    // StorageManager estimate/persisted may be unavailable in private browsing or older WebKit.
-  }
-
   return {
     itemCount: items.length,
     totalBytes,
     opfsCount,
     idbCount,
-    quotaBytes,
-    usageBytes,
-    persisted,
+    quotaBytes: device.quotaBytes,
+    usageBytes: device.usageBytes,
+    persisted: device.persisted,
+  };
+}
+
+type IterableDirectoryHandle = FileSystemDirectoryHandle & {
+  entries?: () => AsyncIterableIterator<[string, FileSystemHandle]>;
+  values?: () => AsyncIterableIterator<FileSystemHandle>;
+};
+
+async function detectVideoContainerMeta(
+  file: File,
+): Promise<{ isVideoLike: boolean; ext: string; mime: string }> {
+  if (file.type && file.type.startsWith('video/')) {
+    const ext = file.type.includes('webm')
+      ? 'webm'
+      : file.type.includes('quicktime')
+        ? 'mov'
+        : file.type.includes('matroska')
+          ? 'mkv'
+          : 'mp4';
+    return { isVideoLike: true, ext, mime: file.type };
+  }
+
+  if (file.size >= 12) {
+    try {
+      const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+      if (head.byteLength >= 8) {
+        const fourCC = String.fromCharCode(head[4], head[5], head[6], head[7]);
+        if (
+          fourCC === 'ftyp' ||
+          fourCC === 'moov' ||
+          fourCC === 'mdat' ||
+          fourCC === 'wide' ||
+          fourCC === 'free'
+        ) {
+          const brand =
+            head.byteLength >= 12
+              ? String.fromCharCode(head[8], head[9], head[10], head[11])
+              : '';
+          if (brand === 'qt  ') {
+            return { isVideoLike: true, ext: 'mov', mime: 'video/quicktime' };
+          }
+          return { isVideoLike: true, ext: 'mp4', mime: 'video/mp4' };
+        }
+        // EBML (WebM / Matroska MKV)
+        if (
+          head[0] === 0x1a &&
+          head[1] === 0x45 &&
+          head[2] === 0xdf &&
+          head[3] === 0xa3
+        ) {
+          return { isVideoLike: true, ext: 'mkv', mime: 'video/x-matroska' };
+        }
+      }
+    } catch {
+      // Ignore header read failures; fall back to filename heuristics below.
+    }
+  }
+
+  const extMatch = file.name.match(/\.([a-zA-Z0-9]{2,5})$/);
+  const lowerExt = extMatch?.[1].toLowerCase() ?? '';
+  if (['mp4', 'm4v', 'mov', 'mkv', 'webm'].includes(lowerExt)) {
+    const mime =
+      lowerExt === 'mov'
+        ? 'video/quicktime'
+        : lowerExt === 'webm'
+          ? 'video/webm'
+          : lowerExt === 'mkv'
+            ? 'video/x-matroska'
+            : 'video/mp4';
+    return { isVideoLike: true, ext: lowerExt, mime };
+  }
+
+  return { isVideoLike: false, ext: 'mp4', mime: 'video/mp4' };
+}
+
+async function listDirectoryHandles(
+  dir: FileSystemDirectoryHandle,
+): Promise<Array<{ name: string; handle: FileSystemHandle }>> {
+  const iterable = dir as IterableDirectoryHandle;
+  const results: Array<{ name: string; handle: FileSystemHandle }> = [];
+
+  if (typeof iterable.entries === 'function') {
+    for await (const [name, handle] of iterable.entries()) {
+      results.push({ name, handle });
+    }
+    return results;
+  }
+
+  if (typeof iterable.values === 'function') {
+    for await (const handle of iterable.values()) {
+      results.push({ name: handle.name, handle });
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Safely scans OPFS (root + managed folder + subdirectories) and IndexedDB videoBlobs
+ * for orphaned videos missing from the library index, restoring them as playable items.
+ * Strictly non-destructive: NEVER deletes or clears any file or database store.
+ */
+export async function recoverOrphanedLibraryVideos(): Promise<OrphanRecoveryResult> {
+  const warnings: string[] = [];
+  const recoveredItems: LibraryItem[] = [];
+  let opfsSupported = false;
+  let opfsFilesFound = 0;
+  let idbOrphansFound = 0;
+  let alreadyInLibraryCount = 0;
+
+  // 1. Read-only inspection of IndexedDB databases (when supported by browser).
+  const databases: DiscoveredDatabaseInfo[] = [];
+  try {
+    const idbFactory = indexedDB as IDBFactory & {
+      databases?: () => Promise<Array<{ name?: string; version?: number }>>;
+    };
+    if (typeof idbFactory.databases === 'function') {
+      const list = await idbFactory.databases();
+      for (const info of list) {
+        if (info?.name) {
+          databases.push({
+            name: info.name,
+            version: typeof info.version === 'number' ? info.version : 0,
+          });
+        }
+      }
+    }
+  } catch {
+    // Some WebKit contexts do not expose indexedDB.databases().
+  }
+
+  // 2. Load existing library items safely.
+  const existingItems = await listLibraryItems();
+  const existingIds = new Set(existingItems.map(item => item.id));
+  const existingOpfsPaths = new Set(
+    existingItems.map(item =>
+      item.opfsPath && item.opfsPath.length > 0
+        ? item.opfsPath.join('/')
+        : `${OPFS_DIR_NAME}/${opfsFileName(item.id)}`,
+    ),
+  );
+
+  // 3. Scan OPFS root and subdirectories without modifying or removing any file.
+  if (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.storage?.getDirectory === 'function'
+  ) {
+    opfsSupported = true;
+    try {
+      const root = await navigator.storage.getDirectory();
+
+      const walkDir = async (
+        dir: FileSystemDirectoryHandle,
+        prefix: string[],
+        depth: number,
+      ): Promise<void> => {
+        if (depth > 4) return;
+        let entries: Array<{ name: string; handle: FileSystemHandle }>;
+        try {
+          entries = await listDirectoryHandles(dir);
+        } catch {
+          return;
+        }
+
+        for (const { name, handle } of entries) {
+          const pathSegments = [...prefix, name];
+          if (handle.kind === 'directory') {
+            await walkDir(handle as FileSystemDirectoryHandle, pathSegments, depth + 1);
+            continue;
+          }
+
+          if (handle.kind !== 'file') continue;
+
+          try {
+            const file = await (handle as FileSystemFileHandle).getFile();
+            if (!file || file.size <= 0) continue;
+
+            opfsFilesFound += 1;
+
+            const pathKey = pathSegments.join('/');
+            const isManagedBin =
+              pathSegments.length === 2 &&
+              pathSegments[0] === OPFS_DIR_NAME &&
+              name.endsWith('.bin');
+            const candidateId = isManagedBin ? name.slice(0, -4) : '';
+
+            if (
+              existingOpfsPaths.has(pathKey) ||
+              (candidateId && existingIds.has(candidateId))
+            ) {
+              alreadyInLibraryCount += 1;
+              continue;
+            }
+
+            const detected = await detectVideoContainerMeta(file);
+            if (!isManagedBin && !detected.isVideoLike) {
+              continue;
+            }
+
+            const now = Date.now();
+            const itemId =
+              candidateId && !existingIds.has(candidateId)
+                ? candidateId
+                : generateItemId();
+            const shortTag = itemId.slice(0, 8);
+            const recoveredFileName = isManagedBin
+              ? `วิดีโอกู้คืน_${shortTag}.${detected.ext}`
+              : name;
+            const recoveredTitle = isManagedBin
+              ? `วิดีโอกู้คืน (${shortTag})`
+              : stripExtension(name);
+
+            const recovered: LibraryItem = {
+              id: itemId,
+              title: recoveredTitle,
+              fileName: recoveredFileName,
+              mimeType: detected.mime || file.type || 'video/mp4',
+              size: file.size,
+              duration: 0,
+              cueCount: 0,
+              translatedCount: 0,
+              cues: [],
+              thumbnailDataUrl: '',
+              lastPosition: 0,
+              createdAt: file.lastModified || now,
+              updatedAt: now,
+              storageBackend: 'opfs',
+              opfsPath: pathSegments,
+            };
+
+            await putItem(recovered);
+            existingIds.add(itemId);
+            existingOpfsPaths.add(pathKey);
+            recoveredItems.push(recovered);
+          } catch {
+            warnings.push(`ข้ามไฟล์ OPFS ที่อ่านไม่ได้: ${pathSegments.join('/')}`);
+          }
+        }
+      };
+
+      await walkDir(root, [], 0);
+    } catch (error) {
+      warnings.push(
+        error instanceof Error
+          ? `ไม่สามารถสแกน OPFS ได้: ${error.message}`
+          : 'ไม่สามารถสแกนพื้นที่ OPFS ได้',
+      );
+    }
+  }
+
+  // 4. Scan IndexedDB videoBlobs keys for any orphaned video blobs missing from items store.
+  try {
+    const blobKeys = await withLibraryDb(async db => {
+      if (!db.objectStoreNames.contains(VIDEO_BLOBS_STORE)) return [];
+      const tx = db.transaction(VIDEO_BLOBS_STORE, 'readonly');
+      return runIdbRequest<IDBValidKey[]>(
+        tx.objectStore(VIDEO_BLOBS_STORE).getAllKeys(),
+      );
+    });
+
+    for (const key of blobKeys) {
+      if (typeof key !== 'string' || !key) continue;
+      if (existingIds.has(key)) {
+        alreadyInLibraryCount += 1;
+        continue;
+      }
+
+      const record = await withLibraryDb(async db => {
+        const tx = db.transaction(VIDEO_BLOBS_STORE, 'readonly');
+        return runIdbRequest<VideoBlobRecord | undefined>(
+          tx.objectStore(VIDEO_BLOBS_STORE).get(key),
+        );
+      });
+
+      if (!record?.blob || (record.size <= 0 && record.blob.size <= 0)) continue;
+
+      idbOrphansFound += 1;
+      const now = Date.now();
+      const rawName = record.fileName || `วิดีโอกู้คืน_${key.slice(0, 8)}.mp4`;
+      const recovered: LibraryItem = {
+        id: key,
+        title: stripExtension(rawName),
+        fileName: rawName,
+        mimeType: record.mimeType || record.blob.type || 'video/mp4',
+        size: record.size || record.blob.size,
+        duration: 0,
+        cueCount: 0,
+        translatedCount: 0,
+        cues: [],
+        thumbnailDataUrl: '',
+        lastPosition: 0,
+        createdAt: record.updatedAt || now,
+        updatedAt: now,
+        storageBackend: 'idb',
+      };
+
+      await putItem(recovered);
+      existingIds.add(key);
+      recoveredItems.push(recovered);
+    }
+  } catch (error) {
+    warnings.push(
+      error instanceof Error
+        ? `ไม่สามารถตรวจ videoBlobs ใน IndexedDB ได้: ${error.message}`
+        : 'ไม่สามารถตรวจข้อมูลวิดีโอใน IndexedDB ได้',
+    );
+  }
+
+  const device = await estimateDeviceStorage();
+
+  return {
+    opfsSupported,
+    opfsFilesFound,
+    idbOrphansFound,
+    recoveredCount: recoveredItems.length,
+    alreadyInLibraryCount,
+    recoveredItems,
+    databases,
+    usageBytes: device.usageBytes,
+    quotaBytes: device.quotaBytes,
+    warnings,
   };
 }

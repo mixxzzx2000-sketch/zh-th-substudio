@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   Captions,
   Check,
@@ -10,12 +11,14 @@ import {
   Loader2,
   Pencil,
   Play,
+  Search,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   formatLibrarySize,
   type LibraryItem,
+  type OrphanRecoveryResult,
   type StorageSummary,
 } from '../utils/libraryStorage';
 
@@ -26,12 +29,15 @@ export interface LibraryModalProps {
   summary: StorageSummary;
   activeLibraryId: string | null;
   loading?: boolean;
+  loadError?: string | null;
+  recovering?: boolean;
   openingId: string | null;
   deletingId: string | null;
   disabled?: boolean;
   onOpenItem: (item: LibraryItem) => Promise<void> | void;
   onRenameItem: (id: string, nextTitle: string) => Promise<void>;
   onDeleteItem: (id: string) => Promise<void>;
+  onRecoverOrphans?: () => Promise<OrphanRecoveryResult>;
 }
 
 function formatClock(seconds: number): string {
@@ -71,12 +77,15 @@ function LibraryPage({
   summary,
   activeLibraryId,
   loading = false,
+  loadError = null,
+  recovering = false,
   openingId,
   deletingId,
   disabled = false,
   onOpenItem,
   onRenameItem,
   onDeleteItem,
+  onRecoverOrphans,
 }: LibraryModalProps) {
   const renameInputRef = useRef<HTMLInputElement>(null);
 
@@ -85,6 +94,7 @@ function LibraryPage({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState('');
+  const [recoverySummary, setRecoverySummary] = useState('');
 
   useEffect(() => {
     if (editingId) {
@@ -112,7 +122,7 @@ function LibraryPage({
         setConfirmDeleteId(null);
         return;
       }
-      if (!openingId && !deletingId) {
+      if (!openingId && !deletingId && !recovering) {
         event.preventDefault();
         onClose();
       }
@@ -120,9 +130,9 @@ function LibraryPage({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [editingId, confirmDeleteId, openingId, deletingId, onClose]);
+  }, [editingId, confirmDeleteId, openingId, deletingId, recovering, onClose]);
 
-  const busy = Boolean(disabled || openingId || deletingId || renamingId);
+  const busy = Boolean(disabled || openingId || deletingId || renamingId || recovering);
 
   function startRename(item: LibraryItem) {
     if (busy) return;
@@ -179,9 +189,53 @@ function LibraryPage({
     }
   }
 
+  async function handleRunRecovery() {
+    if (!onRecoverOrphans || busy) return;
+    setStatusMessage('');
+    setRecoverySummary('');
+    try {
+      const result = await onRecoverOrphans();
+      const parts: string[] = [];
+      parts.push(
+        result.opfsSupported
+          ? `พบไฟล์ใน OPFS ${result.opfsFilesFound} ไฟล์`
+          : 'เบราว์เซอร์ไม่รองรับ OPFS',
+      );
+      if (result.idbOrphansFound > 0) {
+        parts.push(`พบไฟล์ตกค้างใน IDB ${result.idbOrphansFound} ไฟล์`);
+      }
+      parts.push(`กู้คืนได้ ${result.recoveredCount} เรื่อง`);
+      if (result.alreadyInLibraryCount > 0) {
+        parts.push(`มีในคลังแล้ว ${result.alreadyInLibraryCount} เรื่อง`);
+      }
+      if (result.usageBytes !== null) {
+        parts.push(`พื้นที่ใช้งานจริง ${formatLibrarySize(result.usageBytes)}`);
+      }
+      if (result.databases.length > 0) {
+        const dbList = result.databases
+          .map(db => `${db.name} (v${db.version})`)
+          .join(', ');
+        parts.push(`DB: ${dbList}`);
+      }
+      if (result.warnings.length > 0) {
+        parts.push(result.warnings[0]);
+      }
+      setRecoverySummary(parts.join(' · '));
+    } catch (error) {
+      setStatusMessage(
+        error instanceof Error ? error.message : 'สแกนกู้คืนไฟล์ตกค้างไม่สำเร็จ',
+      );
+    }
+  }
+
+  const effectiveUsedBytes =
+    summary.usageBytes !== null
+      ? Math.max(summary.totalBytes, summary.usageBytes)
+      : summary.totalBytes;
+
   const quotaPercent =
     summary.quotaBytes && summary.quotaBytes > 0
-      ? Math.min(100, Math.max(0, (summary.totalBytes / summary.quotaBytes) * 100))
+      ? Math.min(100, Math.max(0, (effectiveUsedBytes / summary.quotaBytes) * 100))
       : null;
 
   return (
@@ -195,7 +249,7 @@ function LibraryPage({
             <button
               type="button"
               className="glass-btn library-back-btn"
-              disabled={Boolean(openingId || deletingId)}
+              disabled={Boolean(openingId || deletingId || recovering)}
               onClick={onClose}
             >
               <ArrowLeft size={18} aria-hidden="true" />
@@ -211,11 +265,19 @@ function LibraryPage({
             <div className="library-summary-row">
               <div className="library-summary-stat">
                 <HardDrive size={16} aria-hidden="true" />
-                <span>พื้นที่ใช้งาน</span>
+                <span>พื้นที่คลัง</span>
                 <strong>{formatLibrarySize(summary.totalBytes)}</strong>
               </div>
               <div className="library-summary-pills">
                 <span className="library-pill">{summary.itemCount} เรื่อง</span>
+                {summary.usageBytes !== null && (
+                  <span
+                    className="library-pill library-pill-accent"
+                    title="ขนาดพื้นที่จริงที่เว็บไซต์นี้ใช้บนอุปกรณ์จาก StorageManager"
+                  >
+                    พื้นที่ใช้งานจริงในเครื่อง: {formatLibrarySize(summary.usageBytes)}
+                  </span>
+                )}
                 {summary.opfsCount > 0 && (
                   <span className="library-pill library-pill-accent">
                     OPFS {summary.opfsCount}
@@ -226,6 +288,26 @@ function LibraryPage({
                 )}
                 {summary.persisted === true && (
                   <span className="library-pill library-pill-mint">จัดเก็บถาวร</span>
+                )}
+                {onRecoverOrphans && (
+                  <button
+                    type="button"
+                    className="glass-btn library-btn-compact"
+                    disabled={busy}
+                    onClick={() => void handleRunRecovery()}
+                  >
+                    {recovering ? (
+                      <>
+                        <Loader2 size={14} className="spin" aria-hidden="true" />
+                        <span>กำลังสแกน...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Search size={14} aria-hidden="true" />
+                        <span>สแกนกู้ไฟล์ตกค้าง</span>
+                      </>
+                    )}
+                  </button>
                 )}
               </div>
             </div>
@@ -241,17 +323,32 @@ function LibraryPage({
                 >
                   <span
                     style={{
-                      transform: `scaleX(${Math.max(summary.totalBytes > 0 ? 0.015 : 0, quotaPercent / 100)})`,
+                      transform: `scaleX(${Math.max(effectiveUsedBytes > 0 ? 0.015 : 0, quotaPercent / 100)})`,
                     }}
                   />
                 </div>
                 <small>
-                  โควต้าโดยประมาณ {formatLibrarySize(summary.quotaBytes)}
+                  {summary.usageBytes !== null
+                    ? `ใช้งานจริง ${formatLibrarySize(summary.usageBytes)} / โควต้าโดยประมาณ ${formatLibrarySize(summary.quotaBytes)}`
+                    : `โควต้าโดยประมาณ ${formatLibrarySize(summary.quotaBytes)}`}
                 </small>
               </div>
             )}
           </div>
         </div>
+
+        {loadError && (
+          <p role="alert" className="error-text library-status-banner">
+            <AlertCircle size={15} style={{ display: 'inline', verticalAlign: '-2px', marginRight: 6 }} aria-hidden="true" />
+            เกิดปัญหาในการเปิดฐานข้อมูลคลัง: {loadError}
+          </p>
+        )}
+
+        {recoverySummary && (
+          <p role="status" className="library-status-banner" style={{ margin: '8px 0 0', fontSize: '0.88rem', opacity: 0.92 }}>
+            {recoverySummary}
+          </p>
+        )}
 
         {statusMessage && (
           <p role="status" className="error-text library-status-banner">
@@ -282,6 +379,33 @@ function LibraryPage({
               เลือกวิดีโอและแปลซับไตเติล จากนั้นกดปุ่ม “บันทึกลงคลัง”
               เพื่อเก็บไว้เปิดดูซ้ำได้ทันทีโดยไม่ต้องเลือกไฟล์ใหม่ทุกครั้ง
             </p>
+            {summary.usageBytes !== null && summary.usageBytes > 0 && (
+              <p style={{ marginTop: 6, opacity: 0.9 }}>
+                ตรวจพบพื้นที่ใช้งานจริงในเครื่อง{' '}
+                <strong>{formatLibrarySize(summary.usageBytes)}</strong> — หากเคยบันทึกวิดีโอไว้ ลองกดปุ่มด้านล่างเพื่อสแกนกู้คืน
+              </p>
+            )}
+            {onRecoverOrphans && (
+              <button
+                type="button"
+                className="glass-btn"
+                style={{ marginTop: 12 }}
+                disabled={busy}
+                onClick={() => void handleRunRecovery()}
+              >
+                {recovering ? (
+                  <>
+                    <Loader2 size={16} className="spin" aria-hidden="true" />
+                    <span>กำลังสแกนไฟล์ตกค้าง...</span>
+                  </>
+                ) : (
+                  <>
+                    <Search size={16} aria-hidden="true" />
+                    <span>สแกนกู้ไฟล์ตกค้าง</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
         ) : (
           <div className="library-grid">

@@ -105,13 +105,16 @@ import {
 import {
   captureVideoThumbnail,
   deleteLibraryItem,
+  estimateDeviceStorage,
   getStorageSummary,
   listLibraryItems,
   loadLibraryVideoFile,
+  recoverOrphanedLibraryVideos,
   requestPersistentStorage,
   saveLibraryItem,
   updateLastPosition,
   type LibraryItem,
+  type OrphanRecoveryResult,
   type StorageSummary,
 } from './utils/libraryStorage';
 import {
@@ -526,6 +529,8 @@ export default function App() {
   const [savingLibrary, setSavingLibrary] = useState(false);
   const [openingLibraryId, setOpeningLibraryId] = useState<string | null>(null);
   const [deletingLibraryId, setDeletingLibraryId] = useState<string | null>(null);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
+  const [recoveringLibrary, setRecoveringLibrary] = useState(false);
 
   const [file, setFile] = useState<File | null>(null);
   const [videoURL, setVideoURL] = useState('');
@@ -905,18 +910,43 @@ export default function App() {
   const refreshLibrary = useCallback(async (showSpinner = false) => {
     if (showSpinner) setLibraryLoading(true);
     try {
-      const [items, summary] = await Promise.all([
-        listLibraryItems(),
-        getStorageSummary(),
-      ]);
+      const items = await listLibraryItems();
+      const summary = await getStorageSummary(items);
       setLibraryItems(items);
       setLibrarySummary(summary);
-    } catch {
-      // IndexedDB may be unavailable in strict private contexts.
+      setLibraryError(null);
+    } catch (error) {
+      const message = errorMessage(error);
+      setLibraryError(message);
+      // Still fetch real device storage usage even if IndexedDB failed to open.
+      const device = await estimateDeviceStorage();
+      setLibrarySummary(previous => ({
+        ...previous,
+        quotaBytes: device.quotaBytes,
+        usageBytes: device.usageBytes,
+        persisted: device.persisted,
+      }));
     } finally {
       if (showSpinner) setLibraryLoading(false);
     }
   }, []);
+
+  const handleRecoverLibraryOrphans = useCallback(async (): Promise<OrphanRecoveryResult> => {
+    setRecoveringLibrary(true);
+    try {
+      const result = await recoverOrphanedLibraryVideos();
+      await refreshLibrary(false);
+      if (result.recoveredCount > 0) {
+        notify(
+          'success',
+          `กู้คืนวิดีโอตกค้างกลับเข้าคลังแล้ว ${result.recoveredCount} เรื่อง`,
+        );
+      }
+      return result;
+    } finally {
+      setRecoveringLibrary(false);
+    }
+  }, [refreshLibrary]);
 
   const persistPlaybackPosition = useCallback((force: boolean) => {
     const id = activeLibraryIdRef.current;
@@ -3703,12 +3733,15 @@ export default function App() {
         summary={librarySummary}
         activeLibraryId={activeLibraryId}
         loading={libraryLoading}
+        loadError={libraryError}
+        recovering={recoveringLibrary}
         openingId={openingLibraryId}
         deletingId={deletingLibraryId}
         disabled={isProcessing || savingLibrary}
         onOpenItem={handleOpenLibraryItem}
         onRenameItem={handleRenameLibraryItem}
         onDeleteItem={handleDeleteLibraryItem}
+        onRecoverOrphans={handleRecoverLibraryOrphans}
       />
 
       <GlossaryModal

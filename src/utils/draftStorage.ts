@@ -92,6 +92,33 @@ function openDraftDb(): Promise<IDBDatabase> {
       return;
     }
 
+    const openWithoutVersion = () => {
+      const fallbackReq = indexedDB.open(DRAFT_DB_NAME);
+      fallbackReq.onsuccess = () => {
+        const db = fallbackReq.result;
+        if (db.objectStoreNames.contains(DRAFT_STORE)) {
+          resolve(db);
+          return;
+        }
+        // Existing DB has a higher version without DRAFT_STORE: bump strictly higher without deleting any store.
+        const nextVersion = db.version + 1;
+        db.close();
+        const upgradeReq = indexedDB.open(DRAFT_DB_NAME, nextVersion);
+        upgradeReq.onupgradeneeded = () => {
+          const upgraded = upgradeReq.result;
+          if (!upgraded.objectStoreNames.contains(DRAFT_STORE)) {
+            const store = upgraded.createObjectStore(DRAFT_STORE, { keyPath: 'key' });
+            store.createIndex('updatedAt', 'updatedAt', { unique: false });
+          }
+        };
+        upgradeReq.onsuccess = () => resolve(upgradeReq.result);
+        upgradeReq.onerror = () =>
+          reject(upgradeReq.error ?? new Error('Failed to upgrade draft DB'));
+      };
+      fallbackReq.onerror = () =>
+        reject(fallbackReq.error ?? new Error('Failed to open existing draft DB'));
+    };
+
     const request = indexedDB.open(DRAFT_DB_NAME, DRAFT_DB_VERSION);
 
     request.onupgradeneeded = () => {
@@ -103,7 +130,13 @@ function openDraftDb(): Promise<IDBDatabase> {
     };
 
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('Failed to open draft DB'));
+    request.onerror = () => {
+      if (request.error?.name === 'VersionError') {
+        openWithoutVersion();
+        return;
+      }
+      reject(request.error ?? new Error('Failed to open draft DB'));
+    };
   });
 }
 
