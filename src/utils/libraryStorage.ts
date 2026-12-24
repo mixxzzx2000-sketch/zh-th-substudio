@@ -87,24 +87,48 @@ const DB_VERSION = 1;
 const ITEMS_STORE = 'items';
 const VIDEO_BLOBS_STORE = 'videoBlobs';
 const OPFS_DIR_NAME = 'zh-th-substudio-videos';
-const OPFS_WRITE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB slices to keep iPadOS RAM low
+const OPFS_WRITE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB slices for WebKit iPadOS stability
 const IDB_FALLBACK_MAX_BYTES = 150 * 1024 * 1024; // Never stuff >150 MB blobs into IndexedDB on Safari
 const QUOTA_HEADROOM_BYTES = 50 * 1024 * 1024; // Reserve 50 MB safety margin
+const HIGH_WRITE_QUOTA_HINT_BYTES = 200 * 1024 * 1024; // If write fails after >= 200 MB, likely Safari origin storage cap
+
+type OpfsStageTag = 'open' | 'read-slice' | 'write' | 'flush';
+
+interface StorageErrorMeta {
+  stage?: OpfsStageTag;
+  writtenBytes?: number;
+  totalBytes?: number;
+  usageBytes?: number | null;
+  quotaBytes?: number | null;
+}
+
+type EnrichedStorageError = Error & { storageMeta?: StorageErrorMeta };
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 let persistRequested = false;
 
-function extractErrorInfo(error: unknown): { name: string; message: string } {
+function extractErrorInfo(error: unknown): {
+  name: string;
+  message: string;
+  meta?: StorageErrorMeta;
+} {
+  const meta =
+    error && typeof error === 'object' && 'storageMeta' in error
+      ? ((error as EnrichedStorageError).storageMeta ?? undefined)
+      : undefined;
+
   if (error instanceof DOMException) {
     return {
       name: error.name || 'DOMException',
       message: error.message.trim(),
+      meta,
     };
   }
   if (error instanceof Error) {
     return {
       name: error.name || 'Error',
       message: error.message.trim(),
+      meta,
     };
   }
   if (error && typeof error === 'object') {
@@ -114,12 +138,12 @@ function extractErrorInfo(error: unknown): { name: string; message: string } {
       'message' in error
         ? String((error as { message?: unknown }).message ?? '').trim()
         : '';
-    return { name: name || 'Error', message };
+    return { name: name || 'Error', message, meta };
   }
   if (typeof error === 'string') {
-    return { name: 'Error', message: error.trim() };
+    return { name: 'Error', message: error.trim(), meta };
   }
-  return { name: 'Error', message: '' };
+  return { name: 'Error', message: '', meta };
 }
 
 function isQuotaError(error: unknown): boolean {
@@ -131,22 +155,58 @@ function isQuotaError(error: unknown): boolean {
   );
 }
 
-function createNamedError(name: string, message: string): Error {
-  const err = new Error(message);
+function createNamedError(
+  name: string,
+  message: string,
+  meta?: StorageErrorMeta,
+): EnrichedStorageError {
+  const err = new Error(message) as EnrichedStorageError;
   err.name = name || 'Error';
+  if (meta) {
+    err.storageMeta = { ...meta };
+  }
   return err;
+}
+
+async function attachEstimateToError(error: Error): Promise<EnrichedStorageError> {
+  const enriched = error as EnrichedStorageError;
+  const currentMeta = enriched.storageMeta ?? {};
+  if (currentMeta.usageBytes !== undefined || currentMeta.quotaBytes !== undefined) {
+    return enriched;
+  }
+  const estimate = await estimateDeviceStorage();
+  enriched.storageMeta = {
+    ...currentMeta,
+    usageBytes: estimate.usageBytes,
+    quotaBytes: estimate.quotaBytes,
+  };
+  return enriched;
+}
+
+function formatStorageEstimateSuffix(meta?: StorageErrorMeta): string {
+  if (!meta) return '';
+  const hasUsage = typeof meta.usageBytes === 'number' && Number.isFinite(meta.usageBytes);
+  const hasQuota = typeof meta.quotaBytes === 'number' && Number.isFinite(meta.quotaBytes);
+  if (!hasUsage && !hasQuota) return '';
+  if (hasUsage && hasQuota) {
+    return ` [พื้นที่ Safari: ใช้แล้ว ${formatLibrarySize(meta.usageBytes!)} / โควต้า ${formatLibrarySize(meta.quotaBytes!)}]`;
+  }
+  if (hasUsage) {
+    return ` [พื้นที่ Safari ใช้แล้ว ${formatLibrarySize(meta.usageBytes!)}]`;
+  }
+  return ` [โควต้า Safari ${formatLibrarySize(meta.quotaBytes!)}]`;
 }
 
 function toFriendlyStorageError(
   error: unknown,
   fallback: string,
   fileSize?: number,
-): Error {
+): EnrichedStorageError {
   const info = extractErrorInfo(error);
 
   if (isQuotaError(error)) {
-    if (info.message && /QuotaExceededError/.test(info.message)) {
-      return createNamedError('QuotaExceededError', info.message);
+    if (info.message && (/QuotaExceededError/.test(info.message) || /Failed at /.test(info.message))) {
+      return createNamedError('QuotaExceededError', info.message, info.meta);
     }
     const sizeText =
       typeof fileSize === 'number' && fileSize > 0
@@ -155,41 +215,64 @@ function toFriendlyStorageError(
     return createNamedError(
       'QuotaExceededError',
       `พื้นที่เก็บข้อมูลของ Safari ไม่พอสำหรับไฟล์${sizeText} (QuotaExceededError)`,
+      info.meta,
     );
   }
 
   if (info.message) {
-    return createNamedError(info.name, info.message);
+    return createNamedError(info.name, info.message, info.meta);
   }
 
   if (info.name && info.name !== 'Error') {
-    return createNamedError(info.name, `${fallback} (${info.name})`);
+    return createNamedError(info.name, `${fallback} (${info.name})`, info.meta);
   }
 
-  return createNamedError('Error', fallback);
+  return createNamedError('Error', fallback, info.meta);
 }
 
 export function formatLibrarySaveError(error: unknown, fileSize?: number): string {
   const info = extractErrorInfo(error);
+  const meta = info.meta;
+  const estimateSuffix =
+    info.message.includes('จากโควต้า') || info.message.includes('[พื้นที่ Safari')
+      ? ''
+      : formatStorageEstimateSuffix(meta);
+
+  const wroteHundredsOfMbAtWrite =
+    (meta?.stage === 'write' || meta?.stage === 'flush') &&
+    typeof meta?.writtenBytes === 'number' &&
+    meta.writtenBytes >= HIGH_WRITE_QUOTA_HINT_BYTES;
+
+  const capHint = wroteHundredsOfMbAtWrite
+    ? ' · เป็นไปได้ว่าติดเพดานพื้นที่เก็บข้อมูลของ Safari iPadOS สำหรับเว็บไซต์นี้'
+    : '';
 
   if (isQuotaError(error)) {
+    if (info.message && /Failed at /.test(info.message)) {
+      return `พื้นที่เก็บข้อมูลของ Safari ไม่พอ (${info.message})${capHint}${estimateSuffix}`;
+    }
     if (info.message && /QuotaExceededError/.test(info.message)) {
-      return info.message;
+      return `${info.message}${capHint}${estimateSuffix}`;
     }
     const sizeText =
       typeof fileSize === 'number' && fileSize > 0
         ? `ขนาด ${formatLibrarySize(fileSize)}`
         : 'นี้';
-    return `พื้นที่เก็บข้อมูลของ Safari ไม่พอสำหรับไฟล์${sizeText} (QuotaExceededError)`;
+    return `พื้นที่เก็บข้อมูลของ Safari ไม่พอสำหรับไฟล์${sizeText} (QuotaExceededError)${capHint}${estimateSuffix}`;
+  }
+
+  if (info.name === 'InvalidStateError') {
+    const detail = info.message || 'Failed to write to file';
+    return `บันทึกไม่สำเร็จ: InvalidStateError — ${detail}${capHint}${estimateSuffix}`;
   }
 
   if (info.message.startsWith('บันทึกไม่สำเร็จ:')) {
-    return info.message;
+    return `${info.message}${capHint}${estimateSuffix}`;
   }
 
   const label = info.name || 'Error';
   const detail = info.message || 'ไม่สามารถบันทึกไฟล์ลงพื้นที่จัดเก็บได้';
-  return `บันทึกไม่สำเร็จ: ${label} — ${detail}`;
+  return `บันทึกไม่สำเร็จ: ${label} — ${detail}${capHint}${estimateSuffix}`;
 }
 
 function generateItemId(): string {
@@ -532,6 +615,9 @@ type OpfsWorkerResponse =
       type: 'error';
       errorName: string;
       errorMessage: string;
+      stage?: OpfsStageTag;
+      writtenBytes?: number;
+      totalBytes?: number;
     };
 
 function writeVideoToOpfsViaWorker(
@@ -593,6 +679,11 @@ function writeVideoToOpfsViaWorker(
         const err = createNamedError(
           msg.errorName || 'OpfsWriteError',
           msg.errorMessage || 'เขียนไฟล์ลง OPFS ไม่สำเร็จ',
+          {
+            stage: msg.stage,
+            writtenBytes: msg.writtenBytes,
+            totalBytes: msg.totalBytes ?? file.size,
+          },
         );
         reject(toFriendlyStorageError(err, 'เขียนไฟล์ลง OPFS ไม่สำเร็จ', file.size));
       }
@@ -636,7 +727,7 @@ async function tryWriteVideoToOpfsMainThread(
   id: string,
   file: File,
   onProgress?: (progress: SaveLibraryProgress) => void,
-): Promise<{ ok: boolean; error?: Error }> {
+): Promise<{ ok: boolean; error?: EnrichedStorageError }> {
   const dir = await getOpfsVideoDirectory(true);
   if (!dir) {
     return {
@@ -695,7 +786,9 @@ async function tryWriteVideoToOpfsMainThread(
     }
     await dir.removeEntry(entryName).catch(() => undefined);
 
-    const friendly = toFriendlyStorageError(error, 'เขียนไฟล์ลง OPFS ไม่สำเร็จ', file.size);
+    const friendly = await attachEstimateToError(
+      toFriendlyStorageError(error, 'เขียนไฟล์ลง OPFS ไม่สำเร็จ', file.size),
+    );
     if (isQuotaError(friendly)) {
       throw friendly;
     }
@@ -708,21 +801,30 @@ async function tryWriteVideoToOpfs(
   id: string,
   file: File,
   onProgress?: (progress: SaveLibraryProgress) => void,
-): Promise<{ ok: boolean; error?: Error }> {
-  // Primary path: Dedicated Web Worker + createSyncAccessHandle() (required for Safari iPadOS 3–5 GB files).
-  let workerError: Error | undefined;
+): Promise<{ ok: boolean; error?: EnrichedStorageError }> {
+  // Primary path: Dedicated Web Worker + createSyncAccessHandle() (4 MB chunks + 64 MB periodic flush).
+  let workerError: EnrichedStorageError | undefined;
   try {
     await writeVideoToOpfsViaWorker(id, file, onProgress);
     return { ok: true };
   } catch (error) {
-    const friendly = toFriendlyStorageError(error, 'เขียนไฟล์ลง OPFS ไม่สำเร็จ', file.size);
-    if (isQuotaError(friendly)) {
+    const friendly = await attachEstimateToError(
+      toFriendlyStorageError(error, 'เขียนไฟล์ลง OPFS ไม่สำเร็จ', file.size),
+    );
+    const meta = friendly.storageMeta;
+    // Fail fast with exact offset + storage estimate on quota errors or mid-stream read/write/flush failures.
+    if (
+      isQuotaError(friendly) ||
+      meta?.stage === 'read-slice' ||
+      meta?.stage === 'write' ||
+      meta?.stage === 'flush'
+    ) {
       throw friendly;
     }
     workerError = friendly;
   }
 
-  // Fallback to main-thread createWritable() only if worker path was unsupported.
+  // Fallback to main-thread createWritable() only if worker/SyncAccessHandle was unsupported.
   const mainResult = await tryWriteVideoToOpfsMainThread(id, file, onProgress);
   if (mainResult.ok) return { ok: true };
 
@@ -1014,9 +1116,12 @@ export async function saveLibraryItem(
       const cause = extractErrorInfo(opfsWrite.error);
       const causeName = cause.name || 'OpfsWriteError';
       const causeDetail = cause.message || 'ไม่สามารถเขียนไฟล์ลง OPFS ได้';
-      throw createNamedError(
-        causeName,
-        `ไม่สามารถบันทึกไฟล์ขนาด ${formatLibrarySize(file.size)} ลง OPFS ได้ (${causeDetail}) และระบบไม่ใช้ IndexedDB กับไฟล์ใหญ่เกิน 150 MB เพื่อป้องกัน Safari ล้มเหลว`,
+      throw await attachEstimateToError(
+        createNamedError(
+          causeName,
+          `ไม่สามารถบันทึกไฟล์ขนาด ${formatLibrarySize(file.size)} ลง OPFS ได้ (${causeDetail}) และระบบไม่ใช้ IndexedDB กับไฟล์ใหญ่เกิน 150 MB เพื่อป้องกัน Safari ล้มเหลว`,
+          cause.meta,
+        ),
       );
     }
 
