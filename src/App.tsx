@@ -1907,7 +1907,23 @@ export default function App() {
             </div>
 
             <div className="cinema-actions">
-              {file && (
+              <button type="button" className="glass-btn file-switch" disabled={isProcessing}
+                onClick={() => fileRef.current?.click()}>
+                <FolderOpen size={17} />{file ? 'เปลี่ยนไฟล์' : 'เลือกไฟล์'}
+              </button>
+            </div>
+          </section>
+
+          <section className="cinema-bar glass-panel enter" aria-label="ข้อมูลไฟล์และภาษาคำบรรยาย">
+            {file && (
+              <div className="cinema-bar-meta">
+                <div className="clip-info">
+                  <FileVideo size={17} />
+                  <div>
+                    <strong title={file.name}>{file.name}</strong>
+                    <small>{formatFileSize(file.size)} · {formatDisplayTime(duration)}</small>
+                  </div>
+                </div>
                 <button type="button" className="glass-btn save-library-btn"
                   data-saved={Boolean(activeLibraryId)}
                   disabled={isProcessing || savingLibrary}
@@ -1929,21 +1945,13 @@ export default function App() {
                     </>
                   )}
                 </button>
-              )}
-              <button type="button" className="glass-btn file-switch" disabled={isProcessing}
-                onClick={() => fileRef.current?.click()}>
-                <FolderOpen size={17} />{file ? 'เปลี่ยนไฟล์' : 'เลือกไฟล์'}
-              </button>
-            </div>
-
-            <div className="cinema-foot">
-              {file && (
-                <div className="clip-info">
-                  <FileVideo size={17} />
-                  <div><strong title={file.name}>{file.name}</strong>
-                    <small>{formatFileSize(file.size)} · {formatDisplayTime(duration)}</small></div>
-                </div>
-              )}
+              </div>
+            )}
+            <div className="cinema-bar-lang">
+              <span className="cinema-bar-label">
+                <Captions size={16} aria-hidden="true" />
+                <span>คำบรรยาย</span>
+              </span>
               <SegmentedControl<SubtitleDisplayMode> label="ภาษาคำบรรยายบนวิดีโอ" options={DISPLAY_MODES}
                 value={displayMode} onChange={setDisplayMode} />
             </div>
