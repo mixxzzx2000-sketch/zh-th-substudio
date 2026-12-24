@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   Captions,
   Check,
   Clock3,
@@ -60,31 +61,11 @@ function formatUpdatedDate(timestamp: number): string {
 }
 
 export function LibraryModal(props: LibraryModalProps) {
-  const [rendered, setRendered] = useState(props.isOpen);
-  const [visible, setVisible] = useState(false);
-
-  useEffect(() => {
-    if (props.isOpen) {
-      setRendered(true);
-      // Commit the starting style to WebKit before revealing the Liquid Glass sheet.
-      let frame = requestAnimationFrame(() => {
-        frame = requestAnimationFrame(() => setVisible(true));
-      });
-      return () => cancelAnimationFrame(frame);
-    }
-
-    setVisible(false);
-    if (!rendered) return;
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const timer = window.setTimeout(() => setRendered(false), reduced ? 0 : 420);
-    return () => window.clearTimeout(timer);
-  }, [props.isOpen, rendered]);
-
-  return rendered ? <LibraryDialog {...props} visible={visible} /> : null;
+  if (!props.isOpen) return null;
+  return <LibraryPage {...props} />;
 }
 
-function LibraryDialog({
-  visible,
+function LibraryPage({
   onClose,
   items,
   summary,
@@ -96,8 +77,7 @@ function LibraryDialog({
   onOpenItem,
   onRenameItem,
   onDeleteItem,
-}: LibraryModalProps & { visible: boolean }) {
-  const dialog = useRef<HTMLDialogElement>(null);
+}: LibraryModalProps) {
   const renameInputRef = useRef<HTMLInputElement>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -105,12 +85,6 @@ function LibraryDialog({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState('');
-
-  useEffect(() => {
-    const element = dialog.current;
-    element?.showModal();
-    return () => element?.close();
-  }, []);
 
   useEffect(() => {
     if (editingId) {
@@ -121,6 +95,32 @@ function LibraryDialog({
       return () => cancelAnimationFrame(frame);
     }
   }, [editingId]);
+
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (document.querySelector('dialog[open]')) return;
+
+      if (editingId) {
+        event.preventDefault();
+        setEditingId(null);
+        setDraftTitle('');
+        return;
+      }
+      if (confirmDeleteId) {
+        event.preventDefault();
+        setConfirmDeleteId(null);
+        return;
+      }
+      if (!openingId && !deletingId) {
+        event.preventDefault();
+        onClose();
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [editingId, confirmDeleteId, openingId, deletingId, onClose]);
 
   const busy = Boolean(disabled || openingId || deletingId || renamingId);
 
@@ -185,113 +185,90 @@ function LibraryDialog({
       : null;
 
   return (
-    <dialog
-      ref={dialog}
-      className="settings-sheet library-sheet primary-glass"
-      data-visible={visible}
+    <section
+      className="library-page enter"
       aria-labelledby="library-title"
-      onCancel={event => {
-        event.preventDefault();
-        if (editingId) {
-          cancelRename();
-          return;
-        }
-        if (confirmDeleteId) {
-          setConfirmDeleteId(null);
-          return;
-        }
-        if (!openingId && !deletingId) {
-          onClose();
-        }
-      }}
-      onClick={event => {
-        if (event.target !== event.currentTarget) return;
-        const { left, right, top, bottom } =
-          event.currentTarget.getBoundingClientRect();
-        if (
-          event.clientX < left ||
-          event.clientX > right ||
-          event.clientY < top ||
-          event.clientY > bottom
-        ) {
-          if (!openingId && !deletingId) {
-            onClose();
-          }
-        }
-      }}
     >
-      <header className="sheet-header library-header">
-        <div className="sheet-title">
-          <h2 id="library-title">
-            <Library size={22} />
-            คลังวิดีโอออฟไลน์
-          </h2>
-          <button
-            type="button"
-            className="glass-btn circle"
-            aria-label="ปิดคลังวิดีโอ"
-            disabled={Boolean(openingId || deletingId)}
-            onClick={onClose}
-          >
-            <X size={20} />
-          </button>
+      <header className="library-page-header glass-panel">
+        <div className="library-page-bar">
+          <div className="library-page-nav">
+            <button
+              type="button"
+              className="glass-btn library-back-btn"
+              disabled={Boolean(openingId || deletingId)}
+              onClick={onClose}
+            >
+              <ArrowLeft size={18} aria-hidden="true" />
+              <span>กลับไปสตูดิโอ</span>
+            </button>
+            <h2 id="library-title" className="library-page-title">
+              <Library size={22} aria-hidden="true" />
+              <span>คลังวิดีโอออฟไลน์</span>
+            </h2>
+          </div>
+
+          <div className="library-summary" aria-label="สรุปพื้นที่ใช้งานของคลัง">
+            <div className="library-summary-row">
+              <div className="library-summary-stat">
+                <HardDrive size={16} aria-hidden="true" />
+                <span>พื้นที่ใช้งาน</span>
+                <strong>{formatLibrarySize(summary.totalBytes)}</strong>
+              </div>
+              <div className="library-summary-pills">
+                <span className="library-pill">{summary.itemCount} เรื่อง</span>
+                {summary.opfsCount > 0 && (
+                  <span className="library-pill library-pill-accent">
+                    OPFS {summary.opfsCount}
+                  </span>
+                )}
+                {summary.idbCount > 0 && (
+                  <span className="library-pill">IDB {summary.idbCount}</span>
+                )}
+                {summary.persisted === true && (
+                  <span className="library-pill library-pill-mint">จัดเก็บถาวร</span>
+                )}
+              </div>
+            </div>
+            {quotaPercent !== null && summary.quotaBytes !== null && (
+              <div className="library-quota-bar">
+                <div
+                  className="library-quota-track"
+                  role="progressbar"
+                  aria-label="สัดส่วนพื้นที่คลังเทียบกับโควต้าเบราว์เซอร์"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(quotaPercent)}
+                >
+                  <span
+                    style={{
+                      transform: `scaleX(${Math.max(summary.totalBytes > 0 ? 0.015 : 0, quotaPercent / 100)})`,
+                    }}
+                  />
+                </div>
+                <small>
+                  โควต้าโดยประมาณ {formatLibrarySize(summary.quotaBytes)}
+                </small>
+              </div>
+            )}
+          </div>
         </div>
 
-        <section className="library-summary" aria-label="สรุปพื้นที่ใช้งานของคลัง">
-          <div className="library-summary-row">
-            <div className="library-summary-stat">
-              <HardDrive size={17} aria-hidden="true" />
-              <span>พื้นที่คลังที่ใช้งาน</span>
-              <strong>{formatLibrarySize(summary.totalBytes)}</strong>
-            </div>
-            <div className="library-summary-pills">
-              <span className="library-pill">{summary.itemCount} เรื่อง</span>
-              {summary.opfsCount > 0 && (
-                <span className="library-pill library-pill-accent">
-                  OPFS {summary.opfsCount}
-                </span>
-              )}
-              {summary.idbCount > 0 && (
-                <span className="library-pill">IDB {summary.idbCount}</span>
-              )}
-              {summary.persisted === true && (
-                <span className="library-pill library-pill-mint">จัดเก็บถาวร</span>
-              )}
-            </div>
-          </div>
-          {quotaPercent !== null && summary.quotaBytes !== null && (
-            <div className="library-quota-bar">
-              <div
-                className="library-quota-track"
-                role="progressbar"
-                aria-label="สัดส่วนพื้นที่คลังเทียบกับโควต้าเบราว์เซอร์"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={Math.round(quotaPercent)}
-              >
-                <span
-                  style={{
-                    transform: `scaleX(${Math.max(summary.totalBytes > 0 ? 0.015 : 0, quotaPercent / 100)})`,
-                  }}
-                />
-              </div>
-              <small>
-                โควต้าเบราว์เซอร์โดยประมาณ {formatLibrarySize(summary.quotaBytes)}
-              </small>
-            </div>
-          )}
-        </section>
+        {statusMessage && (
+          <p role="status" className="error-text library-status-banner">
+            {statusMessage}
+          </p>
+        )}
       </header>
 
-      <div className="scroll-area sheet-scroll library-scroll">
+      <div className="library-page-body">
         {loading && items.length === 0 ? (
-          <div className="empty-state library-empty">
+          <div className="empty-state library-empty glass-panel">
             <Loader2 size={28} className="spin" />
             <h2>กำลังโหลดคลังวิดีโอ...</h2>
             <p>กำลังอ่านรายการวิดีโอและคำบรรยายจากอุปกรณ์ของคุณ</p>
           </div>
         ) : items.length === 0 ? (
-          <div className="empty-state library-empty">
+          <div className="empty-state library-empty glass-panel">
             <div className="language-art" aria-hidden="true">
               <i>
                 <Film />
@@ -523,29 +500,7 @@ function LibraryDialog({
           </div>
         )}
       </div>
-
-      <footer className="sheet-footer primary-glass library-footer">
-        {statusMessage ? (
-          <p role="status" className="error-text">
-            {statusMessage}
-          </p>
-        ) : (
-          <p className="subtext">
-            วิดีโอและคำบรรยายเก็บไว้ในอุปกรณ์แบบออฟไลน์ สามารถเปิดดูซ้ำได้ทันที
-          </p>
-        )}
-        <div>
-          <button
-            type="button"
-            className="glass-btn"
-            disabled={Boolean(openingId || deletingId)}
-            onClick={onClose}
-          >
-            ปิด
-          </button>
-        </div>
-      </footer>
-    </dialog>
+    </section>
   );
 }
 

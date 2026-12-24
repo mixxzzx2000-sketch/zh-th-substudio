@@ -1754,9 +1754,21 @@ export default function App() {
         <div className="utilities">
           <button type="button" className="glass-btn library-trigger"
             aria-label={`คลังวิดีโอ (${libraryItems.length} เรื่อง)`}
-            title="คลังวิดีโอออฟไลน์"
-            disabled={isProcessing}
-            onClick={() => setLibraryOpen(true)}>
+            aria-pressed={libraryOpen}
+            data-active={libraryOpen}
+            title={libraryOpen ? 'กลับไปสตูดิโอ' : 'คลังวิดีโอออฟไลน์'}
+            disabled={isProcessing || Boolean(openingLibraryId || deletingLibraryId)}
+            onClick={() => {
+              if (libraryOpen) {
+                setLibraryOpen(false);
+                return;
+              }
+              videoRef.current?.pause();
+              persistPlaybackPosition(true);
+              setFiltersOpen(false);
+              setLibraryOpen(true);
+              window.scrollTo({ top: 0, behavior: 'auto' });
+            }}>
             <Library size={18} />
             <span>คลังวิดีโอ</span>
             <b className="library-badge" data-nonempty={libraryItems.length > 0}>
@@ -1817,6 +1829,7 @@ export default function App() {
         </div>
       )}
 
+      <div className="studio-view" hidden={libraryOpen}>
       <main className="workspace grid grid-cols-1 lg:grid-cols-12">
         <div className="stage lg:col-span-7">
           <section className="cinema enter" aria-label="วิดีโอต้นฉบับ"
@@ -2188,8 +2201,8 @@ export default function App() {
         <span>ตัดวิดีโอบนอุปกรณ์ · ส่งเสียงไปยัง Groq และข้อความไปยัง OpenRouter</span>
         <span>ดาวน์โหลดไฟล์ก่อนปิดหรือรีโหลดหน้า</span>
       </footer>
-      <SettingsModal isOpen={settingsOpen} settings={settings}
-        onClose={() => setSettingsOpen(false)} onSave={commitSettings} />
+      </div>
+
       <LibraryModal
         isOpen={libraryOpen}
         onClose={() => setLibraryOpen(false)}
@@ -2204,6 +2217,9 @@ export default function App() {
         onRenameItem={handleRenameLibraryItem}
         onDeleteItem={handleDeleteLibraryItem}
       />
+
+      <SettingsModal isOpen={settingsOpen} settings={settings}
+        onClose={() => setSettingsOpen(false)} onSave={commitSettings} />
     </div>
   );
 }
