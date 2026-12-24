@@ -581,19 +581,16 @@ button:active:not(:disabled, .drop-target), .model-picker:active,
 .cinema.is-fullscreen,
 .cinema:fullscreen,
 .cinema:-webkit-full-screen {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 100vw;
-  height: 100vh;
-  height: 100dvh;
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   max-width: none;
   max-height: none;
   margin: 0;
   padding: 0;
   border-radius: 0;
-  background: #000000;
+  background: #000;
   overflow: hidden;
 }
 .cinema.is-fullscreen::after,
@@ -604,32 +601,29 @@ button:active:not(:disabled, .drop-target), .model-picker:active,
 .cinema.is-fullscreen .cinema-screen,
 .cinema:fullscreen .cinema-screen,
 .cinema:-webkit-full-screen .cinema-screen {
-  position: relative;
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  max-height: 100dvh;
   aspect-ratio: auto;
-  flex: 1 1 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: #000000;
+  background: #000;
 }
 .cinema.is-fullscreen .cinema-screen video,
 .cinema:fullscreen .cinema-screen video,
 .cinema:-webkit-full-screen .cinema-screen video {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  max-height: 100dvh;
   object-fit: contain;
 }
 .cinema.is-fullscreen .player-controls,
 .cinema:fullscreen .player-controls,
 .cinema:-webkit-full-screen .player-controls {
-  position: absolute;
-  left: max(16px, var(--safe-left));
-  right: max(16px, var(--safe-right));
-  bottom: max(16px, var(--safe-bottom));
+  position: fixed;
+  left: 16px;
+  right: 16px;
+  bottom: 16px;
   z-index: 30;
   border-top: 0;
   border-radius: 9999px;
@@ -640,12 +634,10 @@ button:active:not(:disabled, .drop-target), .model-picker:active,
     inset 0 0 0 1px rgba(210, 232, 255, 0.14),
     0 14px 36px -10px rgba(0, 0, 0, 0.75);
   opacity: 1;
-  transform: translateY(0);
-  transition: opacity 320ms var(--ease-fluid), transform 320ms var(--ease-fluid);
+  transition: opacity 0.2s ease;
 }
 .cinema[data-controls-hidden="true"] .player-controls {
   opacity: 0;
-  transform: translateY(10px);
   pointer-events: none;
 }
 .cinema[data-controls-hidden="true"] .cinema-screen video {
