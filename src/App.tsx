@@ -71,6 +71,7 @@ import {
   type ProcessingStage,
   type SubtitleCue,
   type SubtitleDisplayMode,
+  type TranscriptionProgressInfo,
   type TrimRange,
 } from './types';
 import {
@@ -86,7 +87,9 @@ import {
 import {
   buildDraftKey,
   deleteDraftCheckpointByKey,
+  extractTranscriptionProgress,
   getLatestDraftCheckpoint,
+  hasIncompleteTranscription,
   loadDraftCheckpoint,
   saveDraftCheckpoint,
   type DraftCheckpoint,
@@ -118,6 +121,7 @@ import {
 } from './services/ffmpegService';
 import {
   applyHallucinationFilter,
+  parseGroqApiKeys,
   transcribeAudioChunks,
 } from './services/groqService';
 import {
@@ -500,6 +504,18 @@ export default function App() {
 
   const [pendingDraft, setPendingDraft] = useState<DraftCheckpoint | null>(null);
   const [draftBannerMode, setDraftBannerMode] = useState<'matched' | 'startup'>('matched');
+  const [transcriptionProgress, setTranscriptionProgress] =
+    useState<TranscriptionProgressInfo | null>(null);
+  const transcriptionProgressRef = useRef<TranscriptionProgressInfo | null>(null);
+  transcriptionProgressRef.current = transcriptionProgress;
+
+  const updateTranscriptionProgress = useCallback(
+    (next: TranscriptionProgressInfo | null) => {
+      transcriptionProgressRef.current = next;
+      setTranscriptionProgress(next);
+    },
+    [],
+  );
 
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
@@ -700,8 +716,20 @@ export default function App() {
       nextTranscriptRange: TrimRange | null,
       nextLibraryId: string | null,
       nextDuration?: number,
-    ) => {
-      if (!targetFile || nextCues.length === 0) return;
+      nextTranscriptionProgress?: TranscriptionProgressInfo | null,
+    ): Promise<void> => {
+      const txProgress =
+        nextTranscriptionProgress !== undefined
+          ? nextTranscriptionProgress
+          : transcriptionProgressRef.current;
+      const hasPendingTx = Boolean(
+        txProgress &&
+          !txProgress.completed &&
+          txProgress.transcribedUpToSec < txProgress.clipEndSec - 1,
+      );
+      if (!targetFile || (nextCues.length === 0 && !hasPendingTx)) {
+        return Promise.resolve();
+      }
       const activeList = nextCues.filter(cue => !cue.filteredOut);
       const translated = activeList.filter(cue => cue.th.trim()).length;
       const preset = getActiveGlossaryPreset(glossary);
@@ -719,9 +747,19 @@ export default function App() {
         libraryId: nextLibraryId,
         translatedCount: translated,
         activeCount: activeList.length,
+        ...(txProgress
+          ? {
+              clipStartSec: txProgress.clipStartSec,
+              clipEndSec: txProgress.clipEndSec,
+              transcribedUpToSec: txProgress.transcribedUpToSec,
+              completedChunkCount: txProgress.completedChunkCount,
+              totalChunkCount: txProgress.totalChunkCount,
+              transcriptionCompleted: txProgress.completed,
+            }
+          : {}),
         updatedAt: Date.now(),
       };
-      void saveDraftCheckpoint(checkpoint);
+      return saveDraftCheckpoint(checkpoint);
     },
     [duration, glossary],
   );
@@ -1156,11 +1194,24 @@ export default function App() {
     );
   }
 
-  function applyDraftCheckpoint(draft: DraftCheckpoint, targetDuration?: number) {
+  function applyDraftCheckpoint(
+    draft: DraftCheckpoint,
+    targetDuration?: number,
+    options?: { silent?: boolean },
+  ): {
+    restoredCues: SubtitleCue[];
+    restoredBatchStates: Record<number, BatchState>;
+    txProgress: TranscriptionProgressInfo | null;
+  } {
     const validDuration = targetDuration && targetDuration > 0 ? targetDuration : duration;
     const restoredCues = draft.cues.map(cue => ({ ...cue }));
+    const restoredBatchStates = { ...draft.batchStates };
+    const txProgress = extractTranscriptionProgress(draft);
+
     setCues(restoredCues);
-    setBatchStates({ ...draft.batchStates });
+    setBatchStates(restoredBatchStates);
+    updateTranscriptionProgress(txProgress);
+
     if (draft.range && draft.range.end > draft.range.start) {
       if (validDuration > 0) {
         const clampedStart = Math.max(0, Math.min(draft.range.start, validDuration));
@@ -1195,14 +1246,31 @@ export default function App() {
     setPendingDraft(null);
     const activeTotal = restoredCues.filter(c => !c.filteredOut).length;
     const translatedTotal = restoredCues.filter(c => !c.filteredOut && c.th.trim()).length;
-    setTab(translatedTotal < activeTotal ? 'batches' : 'cues');
-    notify(
-      'success',
-      `กู้คืนงานค้างแล้ว (แปลแล้ว ${translatedTotal}/${activeTotal} บรรทัด)`,
+    const isTxIncomplete = Boolean(
+      txProgress &&
+        !txProgress.completed &&
+        txProgress.transcribedUpToSec < txProgress.clipEndSec - 1,
     );
+    setTab(!isTxIncomplete && translatedTotal < activeTotal ? 'batches' : 'cues');
+
+    if (!options?.silent) {
+      if (isTxIncomplete && txProgress) {
+        notify(
+          'success',
+          `กู้คืนผลถอดเสียง ${txProgress.completedChunkCount}/${txProgress.totalChunkCount} ส่วนแล้ว (${activeTotal} บรรทัด) กด "ถอดเสียงต่อจากส่วนที่ค้าง" เพื่อทำต่อได้เลย`,
+        );
+      } else {
+        notify(
+          'success',
+          `กู้คืนงานค้างแล้ว (แปลแล้ว ${translatedTotal}/${activeTotal} บรรทัด)`,
+        );
+      }
+    }
+
+    return { restoredCues, restoredBatchStates, txProgress };
   }
 
-  async function handleResumeDraft() {
+  async function handleResumeDraft(autoStartTranscription = false) {
     if (!pendingDraft) return;
     const draft = pendingDraft;
 
@@ -1219,13 +1287,29 @@ export default function App() {
       return;
     }
 
-    applyDraftCheckpoint(draft);
+    const restored = applyDraftCheckpoint(draft, undefined, {
+      silent: autoStartTranscription && hasIncompleteTranscription(draft),
+    });
+
+    if (
+      autoStartTranscription &&
+      restored.txProgress &&
+      !restored.txProgress.completed &&
+      restored.txProgress.transcribedUpToSec < restored.txProgress.clipEndSec - 1
+    ) {
+      resumeTranscription({
+        overrideProgress: restored.txProgress,
+        overrideCues: restored.restoredCues,
+        overrideBatchStates: restored.restoredBatchStates,
+      });
+    }
   }
 
   function handleDiscardDraft() {
     if (!pendingDraft) return;
     const key = pendingDraft.key;
     setPendingDraft(null);
+    updateTranscriptionProgress(null);
     void deleteDraftCheckpointByKey(key);
     notify('info', 'ล้างงานค้างเรียบร้อยแล้ว เริ่มงานใหม่ได้เลย');
   }
@@ -1263,6 +1347,7 @@ export default function App() {
     setTab('cues');
     setActiveLibraryId(null);
     setPendingDraft(null);
+    updateTranscriptionProgress(null);
     setSpeedMenuOpen(false);
     setTunerOpen(false);
     replaceVideoSource(next);
@@ -1400,6 +1485,7 @@ export default function App() {
       setTab('cues');
       setActiveLibraryId(item.id);
       setPendingDraft(null);
+      updateTranscriptionProgress(null);
       setSpeedMenuOpen(false);
       setTunerOpen(false);
       replaceVideoSource(loadedFile);
@@ -1434,6 +1520,7 @@ export default function App() {
             cue => !cue.filteredOut && cue.th.trim(),
           ).length;
           if (
+            hasIncompleteTranscription(draft) ||
             item.cues.length === 0 ||
             draft.translatedCount !== itemTranslated ||
             draft.updatedAt > item.updatedAt
@@ -1892,7 +1979,7 @@ export default function App() {
   }
 
   function ensureKeys(requireGroq: boolean, requireRouter: boolean): boolean {
-    if (requireGroq && !settings.groqApiKey.trim()) {
+    if (requireGroq && parseGroqApiKeys(settings.groqApiKey).length === 0) {
       notify('error', 'กรุณาระบุ Groq API Key ก่อนถอดเสียง');
       setSettingsOpen(true);
       return false;
@@ -2052,6 +2139,218 @@ export default function App() {
     }
   }
 
+  function mergeTranscribedCues(
+    existing: SubtitleCue[],
+    incoming: SubtitleCue[],
+  ): SubtitleCue[] {
+    const combined = [
+      ...existing.map(cue => ({ ...cue })),
+      ...incoming.map(cue => ({ ...cue })),
+    ];
+    combined.sort((a, b) => a.start - b.start || a.end - b.end);
+
+    const deduped: SubtitleCue[] = [];
+    for (const cue of combined) {
+      const prev = deduped[deduped.length - 1];
+      if (
+        prev &&
+        Math.abs(prev.start - cue.start) < 0.15 &&
+        prev.zh.trim() === cue.zh.trim()
+      ) {
+        continue;
+      }
+      deduped.push({
+        ...cue,
+        id: deduped.length + 1,
+      });
+    }
+
+    return deduped;
+  }
+
+  function runTranscriptionFlow(params: {
+    source: File;
+    clipRange: TrimRange;
+    extractRange: TrimRange;
+    initialCues: SubtitleCue[];
+    initialBatchStates: Record<number, BatchState>;
+    baseCompletedChunks: number;
+    priorTotalChunks: number;
+    withTranslation: boolean;
+    sourceLibraryId: string | null;
+    isResume: boolean;
+  }) {
+    const {
+      source,
+      clipRange,
+      extractRange,
+      initialCues,
+      initialBatchStates,
+      baseCompletedChunks,
+      priorTotalChunks,
+      withTranslation,
+      sourceLibraryId,
+      isResume,
+    } = params;
+
+    setPendingDraft(null);
+    videoRef.current?.pause();
+
+    void runJob(
+      'extracting-audio',
+      isResume
+        ? `กำลังดึงเสียงช่วงที่เหลือ (${formatDisplayTime(extractRange.start)} – ${formatDisplayTime(extractRange.end)})...`
+        : 'กำลังอ่านหัวไฟล์ MP4...',
+      async (signal, report) => {
+        const chunks = await extractAudioChunks(source, extractRange, report, signal);
+
+        try {
+          if (signal.aborted) return;
+
+          terminateFFmpeg();
+
+          const grandTotalChunks = Math.max(
+            priorTotalChunks,
+            baseCompletedChunks + chunks.length,
+          );
+          let workingCues = initialCues.map(cue => ({ ...cue }));
+          const workingBatchStates: Record<number, BatchState> = isResume
+            ? { ...initialBatchStates }
+            : {};
+
+          report({
+            stage: 'transcribing',
+            percent: 0,
+            message: isResume
+              ? `กำลังถอดเสียงต่อส่วนที่ ${baseCompletedChunks + 1}/${grandTotalChunks}...`
+              : 'กำลังส่งเสียงไปยัง Groq Whisper',
+          });
+
+          await transcribeAudioChunks(chunks, settings, report, signal, {
+            startingCueId: workingCues.length + 1,
+            displayChunkOffset: baseCompletedChunks,
+            displayChunkTotal: grandTotalChunks,
+            onChunkCompleted: async payload => {
+              if (signal.aborted) return;
+
+              workingCues = mergeTranscribedCues(workingCues, payload.chunkCues);
+              const completedCount = baseCompletedChunks + payload.chunkIndex + 1;
+              const clampedUpTo = Math.min(
+                clipRange.end,
+                payload.transcribedUpToSec,
+              );
+              const isComplete =
+                payload.chunkIndex + 1 >= chunks.length ||
+                clampedUpTo >= clipRange.end - 1;
+
+              const nextTxProgress: TranscriptionProgressInfo = {
+                clipStartSec: clipRange.start,
+                clipEndSec: clipRange.end,
+                transcribedUpToSec: isComplete ? clipRange.end : clampedUpTo,
+                completedChunkCount: completedCount,
+                totalChunkCount: grandTotalChunks,
+                completed: isComplete,
+              };
+
+              setCues(workingCues);
+              setTranscriptRange(clipRange);
+              updateTranscriptionProgress(nextTxProgress);
+
+              if (!isResume && payload.chunkIndex === 0) {
+                setBatchStates({});
+                setSearch('');
+                setPage(0);
+                setOnlyUntranslated(false);
+                setShowFiltered(false);
+                setFollowPlayback(true);
+                setRelativeTime(true);
+              }
+
+              // Persist immediately after each chunk so HTTP 429 / network drops never lose progress.
+              await persistDraftSnapshot(
+                source,
+                workingCues,
+                workingBatchStates,
+                clipRange,
+                clipRange,
+                sourceLibraryId,
+                undefined,
+                nextTxProgress,
+              );
+            },
+          });
+
+          if (signal.aborted) return;
+
+          const finalTxProgress: TranscriptionProgressInfo = {
+            clipStartSec: clipRange.start,
+            clipEndSec: clipRange.end,
+            transcribedUpToSec: clipRange.end,
+            completedChunkCount: grandTotalChunks,
+            totalChunkCount: grandTotalChunks,
+            completed: true,
+          };
+
+          setCues(workingCues);
+          setTranscriptRange(clipRange);
+          updateTranscriptionProgress(finalTxProgress);
+
+          if (!isResume) {
+            setBatchStates({});
+            setSearch('');
+            setPage(0);
+            setOnlyUntranslated(false);
+            setShowFiltered(false);
+            setFollowPlayback(true);
+            setRelativeTime(true);
+          }
+
+          await persistDraftSnapshot(
+            source,
+            workingCues,
+            workingBatchStates,
+            clipRange,
+            clipRange,
+            sourceLibraryId,
+            undefined,
+            finalTxProgress,
+          );
+
+          const count = workingCues.filter(cue => !cue.filteredOut).length;
+
+          if (!count) {
+            notify(
+              'info',
+              workingCues.length
+                ? 'ทุกบรรทัดถูกกรองออก สามารถตรวจสอบได้ในรายการคำบรรยาย'
+                : 'ไม่พบเสียงพูดในช่วงเวลาที่เลือก',
+            );
+            return;
+          }
+
+          if (withTranslation) {
+            await translateCues(workingCues, signal, report, {
+              onlyMissing: isResume,
+              targetFile: source,
+              targetRange: clipRange,
+              targetTranscriptRange: clipRange,
+              targetLibraryId: sourceLibraryId,
+            });
+          } else {
+            notify(
+              'success',
+              isResume
+                ? `ถอดเสียงต่อครบทุกส่วนแล้ว (${count}/${workingCues.length} บรรทัด)`
+                : `ถอดเสียงสำเร็จ ${count}/${workingCues.length} บรรทัด (บันทึกจุดค้างอัตโนมัติแล้ว)`,
+            );
+          }
+        } finally {
+          chunks.length = 0;
+        }
+      },
+    );
+  }
+
   function transcribe(withTranslation: boolean) {
     if (!file || !canProcess || !ensureKeys(true, withTranslation)) return;
 
@@ -2062,80 +2361,57 @@ export default function App() {
       return;
     }
 
-    const source = file;
     const selection = { ...range };
-    const sourceLibraryId = activeLibraryIdRef.current;
+    runTranscriptionFlow({
+      source: file,
+      clipRange: selection,
+      extractRange: selection,
+      initialCues: [],
+      initialBatchStates: {},
+      baseCompletedChunks: 0,
+      priorTotalChunks: 0,
+      withTranslation,
+      sourceLibraryId: activeLibraryIdRef.current,
+      isResume: false,
+    });
+  }
 
-    setPendingDraft(null);
-    videoRef.current?.pause();
+  function resumeTranscription(options?: {
+    overrideProgress?: TranscriptionProgressInfo;
+    overrideCues?: SubtitleCue[];
+    overrideBatchStates?: Record<number, BatchState>;
+  }) {
+    if (!file || isProcessing) return;
 
-    void runJob('extracting-audio', 'กำลังอ่านหัวไฟล์ MP4...', async (signal, report) => {
-      const chunks = await extractAudioChunks(source, selection, report, signal);
+    const progress = options?.overrideProgress ?? transcriptionProgressRef.current;
+    if (
+      !progress ||
+      progress.completed ||
+      progress.transcribedUpToSec >= progress.clipEndSec - 1
+    ) {
+      return;
+    }
 
-      if (signal.aborted) return;
+    if (!ensureKeys(true, false)) return;
 
-      terminateFFmpeg();
+    const clipRange: TrimRange = {
+      start: Math.max(0, progress.clipStartSec),
+      end: Math.min(duration > 0 ? duration : progress.clipEndSec, progress.clipEndSec),
+    };
+    const resumeStart = Math.max(clipRange.start, progress.transcribedUpToSec);
+    if (clipRange.end - resumeStart <= 0.5) return;
 
-      report({
-        stage: 'transcribing',
-        percent: 0,
-        message: 'กำลังส่งเสียงไปยัง Groq Whisper',
-      });
-
-      const result = await transcribeAudioChunks(
-        chunks,
-        settings,
-        report,
-        signal,
-      );
-
-      chunks.length = 0;
-
-      if (signal.aborted) return;
-
-      setCues(result);
-      setTranscriptRange(selection);
-      setBatchStates({});
-      setSearch('');
-      setPage(0);
-      setOnlyUntranslated(false);
-      setShowFiltered(false);
-      setFollowPlayback(true);
-      setRelativeTime(true);
-
-      // Auto-save checkpoint right after transcription completes
-      persistDraftSnapshot(
-        source,
-        result,
-        {},
-        selection,
-        selection,
-        sourceLibraryId,
-      );
-
-      const count = result.filter(cue => !cue.filteredOut).length;
-
-      if (!count) {
-        notify(
-          'info',
-          result.length
-            ? 'ทุกบรรทัดถูกกรองออก สามารถตรวจสอบได้ในรายการคำบรรยาย'
-            : 'ไม่พบเสียงพูดในช่วงเวลาที่เลือก',
-        );
-        return;
-      }
-
-      if (withTranslation) {
-        await translateCues(result, signal, report, {
-          onlyMissing: false,
-          targetFile: source,
-          targetRange: selection,
-          targetTranscriptRange: selection,
-          targetLibraryId: sourceLibraryId,
-        });
-      } else {
-        notify('success', `ถอดเสียงสำเร็จ ${count}/${result.length} บรรทัด (บันทึกจุดค้างอัตโนมัติแล้ว)`);
-      }
+    runTranscriptionFlow({
+      source: file,
+      clipRange,
+      extractRange: { start: resumeStart, end: clipRange.end },
+      initialCues: options?.overrideCues ?? cues,
+      initialBatchStates: options?.overrideBatchStates ?? batchStates,
+      baseCompletedChunks: progress.completedChunkCount,
+      priorTotalChunks: progress.totalChunkCount,
+      withTranslation: false,
+      sourceLibraryId: activeLibraryIdRef.current,
+      isResume: true,
     });
   }
 
@@ -2386,7 +2662,15 @@ export default function App() {
     };
   }, [filtersOpen]);
 
-  const missingKeys = !settings.groqApiKey.trim() || !settings.openrouterApiKey.trim();
+  const missingKeys =
+    parseGroqApiKeys(settings.groqApiKey).length === 0 ||
+    !settings.openrouterApiKey.trim();
+  const hasIncompleteTx = Boolean(
+    transcriptionProgress &&
+      !transcriptionProgress.completed &&
+      transcriptionProgress.transcribedUpToSec < transcriptionProgress.clipEndSec - 1,
+  );
+  const pendingDraftIncompleteTx = hasIncompleteTranscription(pendingDraft);
   const tabs: Segment<Tab>[] = [
     { value: 'cues', label: 'คำบรรยาย', icon: Captions },
     { value: 'batches', label: 'ชุดแปล', icon: Layers3, badge: failedCount },
@@ -2566,12 +2850,18 @@ export default function App() {
             </span>
             <div className="draft-banner-text">
               <strong>
-                {draftBannerMode === 'startup'
-                  ? `พบงานค้างล่าสุด "${pendingDraft.fileName}" (แปลแล้ว ${pendingDraft.translatedCount} / ${pendingDraft.activeCount} บรรทัด)`
-                  : `พบงานค้าง (แปลแล้ว ${pendingDraft.translatedCount} / ${pendingDraft.activeCount} บรรทัด)`}
+                {pendingDraftIncompleteTx
+                  ? draftBannerMode === 'startup'
+                    ? `พบงานถอดเสียงค้าง "${pendingDraft.fileName}" (${pendingDraft.completedChunkCount ?? 0}/${pendingDraft.totalChunkCount ?? '?'} ส่วน · ถึง ${formatDisplayTime(pendingDraft.transcribedUpToSec ?? 0)})`
+                    : `พบงานถอดเสียงค้าง (${pendingDraft.completedChunkCount ?? 0}/${pendingDraft.totalChunkCount ?? '?'} ส่วน · ถึง ${formatDisplayTime(pendingDraft.transcribedUpToSec ?? 0)} / ${formatDisplayTime(pendingDraft.clipEndSec ?? pendingDraft.range.end)})`
+                  : draftBannerMode === 'startup'
+                    ? `พบงานค้างล่าสุด "${pendingDraft.fileName}" (แปลแล้ว ${pendingDraft.translatedCount} / ${pendingDraft.activeCount} บรรทัด)`
+                    : `พบงานค้าง (แปลแล้ว ${pendingDraft.translatedCount} / ${pendingDraft.activeCount} บรรทัด)`}
               </strong>
               <small>
-                บันทึกจุดค้างอัตโนมัติในอุปกรณ์
+                {pendingDraftIncompleteTx
+                  ? `บันทึกซับแล้ว ${pendingDraft.activeCount} บรรทัด · ถอดต่อเฉพาะช่วงเวลาที่เหลือโดยไม่เสียโควต้าซ้ำ`
+                  : 'บันทึกจุดค้างอัตโนมัติในอุปกรณ์'}
                 {pendingDraft.glossaryPresetName
                   ? ` · พจนานุกรม: ${pendingDraft.glossaryPresetName}`
                   : ''}
@@ -2579,16 +2869,37 @@ export default function App() {
             </div>
           </div>
           <div className="draft-banner-actions">
-            <button
-              type="button"
-              className="glass-btn-primary draft-resume-btn"
-              onClick={() => void handleResumeDraft()}
-            >
-              {draftBannerMode === 'startup' &&
-              !libraryItems.some(item => item.id === pendingDraft.libraryId)
-                ? 'เลือกไฟล์เดิมเพื่อทำต่อ'
-                : 'ทำต่อจากเดิม'}
-            </button>
+            {pendingDraftIncompleteTx && draftBannerMode === 'matched' ? (
+              <>
+                <button
+                  type="button"
+                  className="glass-btn-primary draft-resume-btn"
+                  onClick={() => void handleResumeDraft(true)}
+                >
+                  ถอดเสียงต่อจากส่วนที่ค้าง
+                </button>
+                <button
+                  type="button"
+                  className="glass-btn"
+                  onClick={() => void handleResumeDraft(false)}
+                >
+                  ดูซับที่ถอดไว้
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="glass-btn-primary draft-resume-btn"
+                onClick={() => void handleResumeDraft(false)}
+              >
+                {draftBannerMode === 'startup' &&
+                !libraryItems.some(item => item.id === pendingDraft.libraryId)
+                  ? 'เลือกไฟล์เดิมเพื่อทำต่อ'
+                  : pendingDraftIncompleteTx
+                    ? 'เปิดคลิปเพื่อถอดเสียงต่อ'
+                    : 'ทำต่อจากเดิม'}
+              </button>
+            )}
             <button
               type="button"
               className="glass-btn draft-discard-btn"
@@ -3114,6 +3425,17 @@ export default function App() {
             </div>
 
             <div className="dock-actions">
+              {hasIncompleteTx && transcriptionProgress && (
+                <button
+                  type="button"
+                  className="glass-btn-primary automatic"
+                  disabled={!file || isProcessing}
+                  onClick={() => resumeTranscription()}
+                >
+                  <RotateCcw size={18} />
+                  ถอดเสียงต่อจากส่วนที่ค้าง ({transcriptionProgress.completedChunkCount}/{transcriptionProgress.totalChunkCount} · ต่อจาก {formatDisplayTime(transcriptionProgress.transcribedUpToSec)})
+                </button>
+              )}
               <button type="button" className="glass-btn-primary automatic" disabled={!canProcess}
                 onClick={() => transcribe(true)}>
                 <AudioLines size={22} />ถอดเสียงจีนและแปลไทยอัตโนมัติ

@@ -8,6 +8,8 @@ import type { AudioChunk } from './ffmpegService';
 const GROQ_ENDPOINT =
   'https://api.groq.com/openai/v1/audio/transcriptions';
 
+type GroqWhisperModel = AppSettings['groqModel'];
+
 interface GroqSegment {
   start: number;
   end: number;
@@ -20,6 +22,49 @@ interface GroqTranscriptionResponse {
   text?: string;
   duration?: number;
   segments?: GroqSegment[];
+}
+
+export interface TranscribeChunkCompletedPayload {
+  chunkIndex: number;
+  chunkTotal: number;
+  chunk: AudioChunk;
+  chunkCues: SubtitleCue[];
+  transcribedUpToSec: number;
+  modelUsed: GroqWhisperModel;
+}
+
+export interface TranscribeAudioOptions {
+  startingCueId?: number;
+  displayChunkOffset?: number;
+  displayChunkTotal?: number;
+  onChunkCompleted?: (
+    payload: TranscribeChunkCompletedPayload,
+  ) => void | Promise<void>;
+}
+
+/**
+ * Parses one or more Groq API keys separated by commas or newlines.
+ */
+export function parseGroqApiKeys(raw: string): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+
+  for (const part of raw.split(/[\r\n,]+/)) {
+    const trimmed = part.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      keys.push(trimmed);
+    }
+  }
+
+  return keys;
+}
+
+function getCandidateModels(primary: GroqWhisperModel): GroqWhisperModel[] {
+  if (primary === 'whisper-large-v3-turbo') {
+    return ['whisper-large-v3-turbo', 'whisper-large-v3'];
+  }
+  return ['whisper-large-v3', 'whisper-large-v3-turbo'];
 }
 
 function throwIfAborted(signal?: AbortSignal): void {
@@ -39,15 +84,103 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+function parseDurationTextToSeconds(text: string): number | null {
+  const normalized = text.trim().toLowerCase();
+  if (!normalized) return null;
+
+  const unitRegex =
+    /(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m(?!s)|seconds?|secs?|s|ms)/gi;
+  let totalSec = 0;
+  let matched = false;
+  let match: RegExpExecArray | null = unitRegex.exec(normalized);
+
+  while (match !== null) {
+    const value = Number(match[1]);
+    const unit = match[2].toLowerCase();
+    if (Number.isFinite(value) && value >= 0) {
+      matched = true;
+      if (unit.startsWith('h')) {
+        totalSec += value * 3600;
+      } else if (unit === 'ms') {
+        totalSec += value / 1000;
+      } else if (unit.startsWith('m')) {
+        totalSec += value * 60;
+      } else {
+        totalSec += value;
+      }
+    }
+    match = unitRegex.exec(normalized);
+  }
+
+  return matched && totalSec > 0 ? Math.ceil(totalSec) : null;
+}
+
+function extractRateLimitWaitSeconds(
+  response: Response,
+  errorMessage: string,
+): number | null {
+  const candidates: number[] = [];
+
+  const retryAfter = response.headers.get('retry-after')?.trim();
+  if (retryAfter) {
+    const asNumber = Number(retryAfter);
+    if (Number.isFinite(asNumber) && asNumber > 0) {
+      candidates.push(Math.ceil(asNumber));
+    } else {
+      const asDate = Date.parse(retryAfter);
+      if (Number.isFinite(asDate)) {
+        const diffSec = Math.ceil((asDate - Date.now()) / 1000);
+        if (diffSec > 0) candidates.push(diffSec);
+      }
+    }
+  }
+
+  const resetHeaders = [
+    response.headers.get('x-ratelimit-reset-requests'),
+    response.headers.get('x-ratelimit-reset-tokens'),
+  ];
+  for (const headerVal of resetHeaders) {
+    if (!headerVal) continue;
+    const parsed = parseDurationTextToSeconds(headerVal);
+    if (parsed !== null) candidates.push(parsed);
+  }
+
+  const msgMatch = errorMessage.match(
+    /try again in\s+([0-9a-z.\s]+?)(?:[.,;]|$)/i,
+  );
+  if (msgMatch?.[1]) {
+    const parsed = parseDurationTextToSeconds(msgMatch[1]);
+    if (parsed !== null) candidates.push(parsed);
+  }
+
+  if (candidates.length === 0) return null;
+  return Math.min(...candidates);
+}
+
+function formatThaiWaitDuration(totalSeconds: number): string {
+  const sec = Math.max(1, Math.ceil(totalSeconds));
+  const hours = Math.floor(sec / 3600);
+  const minutes = Math.floor((sec % 3600) / 60);
+  const remSec = sec % 60;
+
+  const parts: string[] = [];
+  if (hours > 0) parts.push(`${hours} ชั่วโมง`);
+  if (minutes > 0) parts.push(`${minutes} นาที`);
+  if (remSec > 0 && hours === 0) parts.push(`${remSec} วินาที`);
+  return parts.join(' ') || `${sec} วินาที`;
+}
+
 async function readGroqError(response: Response): Promise<string> {
   const body = await response.text();
 
   try {
     const data = JSON.parse(body) as {
-      error?: {
-        message?: string;
-        code?: string;
-      } | string;
+      error?:
+        | {
+            message?: string;
+            code?: string;
+          }
+        | string;
       message?: string;
     };
 
@@ -68,6 +201,26 @@ async function readGroqError(response: Response): Promise<string> {
     response.statusText ||
     'Unknown Groq API error'
   );
+}
+
+function buildTranscriptionFormData(
+  chunk: AudioChunk,
+  model: GroqWhisperModel,
+  prompt: string,
+): FormData {
+  const formData = new FormData();
+  formData.append('file', chunk.blob, chunk.filename);
+  formData.append('model', model);
+  formData.append('language', 'zh');
+  formData.append('response_format', 'verbose_json');
+  formData.append('timestamp_granularities[]', 'segment');
+  formData.append('temperature', '0');
+
+  if (prompt) {
+    formData.append('prompt', prompt);
+  }
+
+  return formData;
 }
 
 export function applyHallucinationFilter(
@@ -117,9 +270,7 @@ export function applyHallucinationFilter(
       cue.avgLogprob < settings.avgLogprobThreshold
     ) {
       filterReason = 'low-confidence';
-    } else if (
-      blacklist.some(entry => searchable.includes(entry))
-    ) {
+    } else if (blacklist.some(entry => searchable.includes(entry))) {
       filterReason = 'blacklist-match';
     } else if (consecutiveCount > 2) {
       filterReason = 'consecutive-duplicate';
@@ -138,13 +289,14 @@ export async function transcribeAudioChunks(
   settings: AppSettings,
   onProgress?: (p: ProcessingProgress) => void,
   signal?: AbortSignal,
+  options?: TranscribeAudioOptions,
 ): Promise<SubtitleCue[]> {
   throwIfAborted(signal);
 
-  const apiKey = settings.groqApiKey.trim();
+  const apiKeys = parseGroqApiKeys(settings.groqApiKey);
   const prompt = settings.groqPrompt.trim();
 
-  if (!apiKey) {
+  if (apiKeys.length === 0) {
     throw new Error('กรุณาระบุ Groq API Key ในหน้าตั้งค่า');
   }
 
@@ -158,56 +310,132 @@ export async function transcribeAudioChunks(
     return [];
   }
 
+  const candidateModels = getCandidateModels(settings.groqModel);
+  const attemptPlan: { keyIndex: number; apiKey: string; model: GroqWhisperModel }[] = [];
+  for (let keyIndex = 0; keyIndex < apiKeys.length; keyIndex++) {
+    for (const model of candidateModels) {
+      attemptPlan.push({
+        keyIndex,
+        apiKey: apiKeys[keyIndex],
+        model,
+      });
+    }
+  }
+
+  // Remember (keyIndex:model) pairs that already hit HTTP 429 during this run so
+  // subsequent chunks jump straight to a working model/key without wasted calls.
+  const exhaustedPairs = new Set<string>();
+
+  const displayOffset = options?.displayChunkOffset ?? 0;
+  const displayTotal = options?.displayChunkTotal ?? chunks.length;
+
   const rawCues: SubtitleCue[] = [];
-  let nextId = 1;
+  let nextId = options?.startingCueId ?? 1;
+  let completedInRun = 0;
 
   for (let index = 0; index < chunks.length; index++) {
     throwIfAborted(signal);
 
     const chunk = chunks[index];
-    const chunkLabel = `${index + 1}/${chunks.length}`;
+    const shownIndex = displayOffset + index + 1;
+    const chunkLabel = `${shownIndex}/${displayTotal}`;
+    const basePercent = Math.floor((index / chunks.length) * 100);
 
     if (chunk.blob.size === 0) {
       throw new Error(`ไฟล์เสียงส่วนที่ ${chunkLabel} ว่างเปล่า`);
     }
 
-    onProgress?.({
-      stage: 'transcribing',
-      percent: Math.floor((index / chunks.length) * 100),
-      message: `กำลังถอดเสียงภาษาจีน ${chunkLabel}`,
-    });
+    let response: Response | null = null;
+    let usedModel: GroqWhisperModel = settings.groqModel;
+    let minWaitSeconds: number | null = null;
+    let lastRateLimitMessage = '';
+    let triedAnyCandidate = false;
+    let activeKeyIndex = -1;
 
-    const formData = new FormData();
-
-    formData.append('file', chunk.blob, chunk.filename);
-    formData.append('model', settings.groqModel);
-    formData.append('language', 'zh');
-    formData.append('response_format', 'verbose_json');
-    formData.append('timestamp_granularities[]', 'segment');
-    formData.append('temperature', '0');
-
-    if (prompt) {
-      formData.append('prompt', prompt);
-    }
-
-    const response = await fetch(GROQ_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: formData,
-      signal,
-    });
-
-    throwIfAborted(signal);
-
-    if (!response.ok) {
-      const message = await readGroqError(response);
+    for (const candidate of attemptPlan) {
+      const pairId = `${candidate.keyIndex}:${candidate.model}`;
+      if (exhaustedPairs.has(pairId)) continue;
 
       throwIfAborted(signal);
 
+      if (!triedAnyCandidate) {
+        const keySuffix =
+          apiKeys.length > 1 ? ` · คีย์ #${candidate.keyIndex + 1}` : '';
+        const modelSuffix =
+          candidate.model !== settings.groqModel ? ` (${candidate.model})` : '';
+        onProgress?.({
+          stage: 'transcribing',
+          percent: basePercent,
+          message: `กำลังถอดเสียงภาษาจีน ${chunkLabel}${modelSuffix}${keySuffix}`,
+        });
+      } else if (candidate.keyIndex !== activeKeyIndex) {
+        onProgress?.({
+          stage: 'transcribing',
+          percent: basePercent,
+          message: `ส่วนที่ ${chunkLabel} ติด 429 · สลับไปใช้คีย์สำรอง #${candidate.keyIndex + 1} (${candidate.model}) อัตโนมัติ...`,
+        });
+      } else {
+        onProgress?.({
+          stage: 'transcribing',
+          percent: basePercent,
+          message: `ส่วนที่ ${chunkLabel} ติด 429 · สลับไปใช้ ${candidate.model} อัตโนมัติ...`,
+        });
+      }
+
+      triedAnyCandidate = true;
+      activeKeyIndex = candidate.keyIndex;
+
+      const formData = buildTranscriptionFormData(chunk, candidate.model, prompt);
+      const res = await fetch(GROQ_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${candidate.apiKey}`,
+        },
+        body: formData,
+        signal,
+      });
+
+      throwIfAborted(signal);
+
+      if (res.ok) {
+        response = res;
+        usedModel = candidate.model;
+        break;
+      }
+
+      const errorText = await readGroqError(res);
+      throwIfAborted(signal);
+
+      if (res.status === 429) {
+        exhaustedPairs.add(pairId);
+        lastRateLimitMessage = errorText;
+        const waitSec = extractRateLimitWaitSeconds(res, errorText);
+        if (
+          waitSec !== null &&
+          (minWaitSeconds === null || waitSec < minWaitSeconds)
+        ) {
+          minWaitSeconds = waitSec;
+        }
+        continue;
+      }
+
       throw new Error(
-        `Groq HTTP ${response.status} · ส่วนที่ ${chunkLabel}: ${message}`,
+        `Groq HTTP ${res.status} · ส่วนที่ ${chunkLabel}: ${errorText}`,
+      );
+    }
+
+    if (!response) {
+      const waitHint =
+        minWaitSeconds !== null
+          ? `กรุณารอประมาณ ${formatThaiWaitDuration(minWaitSeconds)} แล้วกด "ถอดเสียงต่อจากส่วนที่ค้าง"`
+          : 'กรุณารอสักครู่หรือเพิ่ม Groq API Key สำรอง (คั่นด้วย ,) แล้วกด "ถอดเสียงต่อจากส่วนที่ค้าง"';
+      const savedNote =
+        completedInRun > 0 || displayOffset > 0
+          ? ' (บันทึกผลส่วนที่ถอดเสร็จแล้วไว้เรียบร้อย)'
+          : '';
+      const detail = lastRateLimitMessage ? ` — ${lastRateLimitMessage}` : '';
+      throw new Error(
+        `Groq HTTP 429 · ส่วนที่ ${chunkLabel} (ทุกโมเดลและทุกคีย์เต็มโควต้า): ${waitHint}${savedNote}${detail}`,
       );
     }
 
@@ -231,6 +459,8 @@ export async function transcribeAudioChunks(
       );
     }
 
+    const chunkRawCues: SubtitleCue[] = [];
+
     if (Array.isArray(data.segments) && data.segments.length > 0) {
       for (const segment of data.segments) {
         throwIfAborted(signal);
@@ -246,7 +476,7 @@ export async function transcribeAudioChunks(
           continue;
         }
 
-        rawCues.push({
+        const cue: SubtitleCue = {
           id: nextId++,
           start: chunk.offsetSeconds + segment.start,
           end: chunk.offsetSeconds + segment.end,
@@ -258,7 +488,9 @@ export async function transcribeAudioChunks(
           avgLogprob: isFiniteNumber(segment.avg_logprob)
             ? segment.avg_logprob
             : undefined,
-        });
+        };
+        chunkRawCues.push(cue);
+        rawCues.push(cue);
       }
     } else if (typeof data.text === 'string' && data.text.trim()) {
       const duration =
@@ -266,19 +498,37 @@ export async function transcribeAudioChunks(
           ? Math.min(data.duration, chunk.durationSeconds)
           : chunk.durationSeconds;
 
-      rawCues.push({
+      const cue: SubtitleCue = {
         id: nextId++,
         start: chunk.offsetSeconds,
         end: chunk.offsetSeconds + duration,
         zh: data.text.trim(),
         th: '',
+      };
+      chunkRawCues.push(cue);
+      rawCues.push(cue);
+    }
+
+    completedInRun += 1;
+
+    const filteredChunkCues = applyHallucinationFilter(chunkRawCues, settings);
+    const transcribedUpToSec = chunk.offsetSeconds + chunk.durationSeconds;
+
+    if (options?.onChunkCompleted) {
+      await options.onChunkCompleted({
+        chunkIndex: index,
+        chunkTotal: chunks.length,
+        chunk,
+        chunkCues: filteredChunkCues,
+        transcribedUpToSec,
+        modelUsed: usedModel,
       });
     }
 
     onProgress?.({
       stage: 'transcribing',
       percent: Math.round(((index + 1) / chunks.length) * 100),
-      message: `ถอดเสียงแล้ว ${chunkLabel} · ${rawCues.length} บรรทัด`,
+      message: `ถอดเสียงแล้ว ${chunkLabel} (${usedModel}) · บันทึกจุดค้างแล้ว`,
     });
   }
 

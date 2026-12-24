@@ -51,6 +51,15 @@ export interface TrimRange {
   end: number;
 }
 
+export interface TranscriptionProgressInfo {
+  clipStartSec: number;
+  clipEndSec: number;
+  transcribedUpToSec: number;
+  completedChunkCount: number;
+  totalChunkCount: number;
+  completed: boolean;
+}
+
 export interface OpenRouterProviderConfig {
   allowFallbacks: boolean;
   zeroDataRetention: boolean;
