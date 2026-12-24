@@ -1639,7 +1639,7 @@ export default function App() {
               </button>
               <button type="button" className="glass-btn" disabled={!canProcess} onClick={() => transcribe(false)}>
                 <Mic size={18} />ถอดเสียงอย่างเดียว
-              </button>
+              </button><label className="glass-btn" style={{ cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "6px" }}><input type="file" accept=".srt,.txt,text/plain" style={{ display: "none" }} onChange={async (e) => { const file = e.target.files?.[0]; if (!file) return; const raw = (await file.text()).replace(/^\uFEFF/, "").replace(/\r\n/g, "\n"); const isTh = /[ก-๙]/.test(raw); const toSec = (ts: string): number => { const m = ts.trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/); return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000 : 0; }; const parsed: SubtitleCue[] = []; let idx = 0; for (const blk of raw.split(/\n{2,}/)) { const lines = blk.split("\n").map((l) => l.trim()).filter(Boolean); const ti = lines.findIndex((l) => l.includes("-->")); if (ti < 0) continue; const ps = (lines[ti] ?? "").split("-->"); if (ps.length < 2) continue; const txt = lines.slice(ti + 1).join("\n").trim(); if (!txt) continue; idx += 1; parsed.push({ id: idx, start: toSec(ps[0] ?? ""), end: toSec(ps[1] ?? ""), zh: isTh ? "" : txt, th: isTh ? txt : "" }); } if (parsed.length > 0) setCues(parsed); e.target.value = ""; }} />นำเข้า .srt</label>
               <button type="button" className="glass-btn" disabled={!canProcess}
                 title="การตัดแบบไม่เข้ารหัสใหม่อาจเริ่มใกล้คีย์เฟรมของวิดีโอต้นฉบับ" onClick={trimVideo}>
                 <Scissors size={18} />ตัดคลิป Lossless
