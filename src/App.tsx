@@ -434,6 +434,8 @@ export default function App() {
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fsControlsVisible, setFsControlsVisible] = useState(true);
+  const [scrubbing, setScrubbing] = useState(false);
   const [dragging, setDragging] = useState(false);
 
   const [range, setRange] = useState<TrimRange>({
@@ -460,6 +462,8 @@ export default function App() {
   const [notice, setNotice] = useState<Notice | null>(null);
 
   const cinemaPlayerRef = useRef<HTMLElement>(null);
+  const fsHideTimerRef = useRef<number | null>(null);
+  const wakeTapConsumedRef = useRef(false);
   const videoRef = useRef<HTMLVideoElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -477,12 +481,51 @@ export default function App() {
 
   activeLibraryIdRef.current = activeLibraryId;
 
+  const clearFsHideTimer = useCallback(() => {
+    if (fsHideTimerRef.current !== null) {
+      window.clearTimeout(fsHideTimerRef.current);
+      fsHideTimerRef.current = null;
+    }
+  }, []);
+
+  const revealFsControls = useCallback(() => {
+    setFsControlsVisible(true);
+    clearFsHideTimer();
+    if (isFullscreen && playing && !scrubbing) {
+      fsHideTimerRef.current = window.setTimeout(() => {
+        setFsControlsVisible(false);
+        fsHideTimerRef.current = null;
+      }, 2500);
+    }
+  }, [clearFsHideTimer, isFullscreen, playing, scrubbing]);
+
+  useEffect(() => {
+    if (!isFullscreen || !playing || scrubbing) {
+      clearFsHideTimer();
+      setFsControlsVisible(true);
+      return;
+    }
+
+    clearFsHideTimer();
+    fsHideTimerRef.current = window.setTimeout(() => {
+      setFsControlsVisible(false);
+      fsHideTimerRef.current = null;
+    }, 2500);
+
+    return clearFsHideTimer;
+  }, [isFullscreen, playing, scrubbing, clearFsHideTimer]);
+
   useEffect(() => {
     function handleFullscreenChange() {
       const doc = document as Document & {
         webkitFullscreenElement?: Element | null;
       };
-      setIsFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
+      const nextFs = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+      setIsFullscreen(nextFs);
+      setFsControlsVisible(true);
+      if (!nextFs) {
+        setScrubbing(false);
+      }
     }
 
     document.addEventListener('fullscreenchange', handleFullscreenChange);
@@ -1944,8 +1987,25 @@ export default function App() {
       <div className="studio-view" hidden={libraryOpen}>
       <main className="workspace grid grid-cols-1 lg:grid-cols-12">
         <div className="stage lg:col-span-7">
-          <section ref={cinemaPlayerRef} className="cinema enter" aria-label="วิดีโอต้นฉบับ"
-            data-drag={dragging} data-loaded={!!videoURL}
+          <section ref={cinemaPlayerRef}
+            className={`cinema enter${isFullscreen ? ' is-fullscreen' : ''}`}
+            aria-label="วิดีโอต้นฉบับ"
+            data-drag={dragging}
+            data-loaded={!!videoURL}
+            data-fullscreen={isFullscreen}
+            data-controls-hidden={isFullscreen && !fsControlsVisible}
+            onPointerMove={event => {
+              if (isFullscreen && event.pointerType !== 'touch') {
+                revealFsControls();
+              }
+            }}
+            onPointerDown={event => {
+              if (!isFullscreen) return;
+              if (event.target === videoRef.current && !fsControlsVisible) {
+                wakeTapConsumedRef.current = true;
+              }
+              revealFsControls();
+            }}
             onDragOver={event => {
               event.preventDefault();
               if (!isProcessing) setDragging(true);
@@ -1973,7 +2033,14 @@ export default function App() {
               {videoURL ? (
                 <>
                   <video key={videoURL} ref={videoRef} src={videoURL} playsInline muted={muted} preload="metadata"
-                    onClick={() => void togglePlayback()}
+                    onClick={() => {
+                      if (wakeTapConsumedRef.current) {
+                        wakeTapConsumedRef.current = false;
+                        return;
+                      }
+                      void togglePlayback();
+                      if (isFullscreen) revealFsControls();
+                    }}
                     onVolumeChange={event => setMuted(event.currentTarget.muted || event.currentTarget.volume === 0)}
                     onLoadedMetadata={handleMetadata} onTimeUpdate={syncPlayback}
                     onSeeked={() => {
@@ -2032,13 +2099,23 @@ export default function App() {
             </div>
 
             {videoURL && (
-              <div className="player-controls" role="group" aria-label="ควบคุมการเล่นวิดีโอ">
+              <div
+                className="player-controls"
+                role="group"
+                aria-label="ควบคุมการเล่นวิดีโอ"
+                onPointerDown={() => {
+                  if (isFullscreen) revealFsControls();
+                }}
+              >
                 <button
                   type="button"
                   className="player-btn player-btn-play"
                   aria-label={playing ? 'หยุดชั่วคราว' : 'เล่นวิดีโอ'}
                   disabled={!ready}
-                  onClick={() => void togglePlayback()}
+                  onClick={() => {
+                    void togglePlayback();
+                    if (isFullscreen) revealFsControls();
+                  }}
                 >
                   {playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" />}
                 </button>
@@ -2054,9 +2131,29 @@ export default function App() {
                   style={{
                     '--scrub-progress': `${duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0}%`,
                   } as CSSProperties}
-                  onChange={event => seekTo(Number(event.target.value))}
-                  onPointerUp={() => persistPlaybackPosition(true)}
-                  onTouchEnd={() => persistPlaybackPosition(true)}
+                  onPointerDown={() => {
+                    setScrubbing(true);
+                    if (isFullscreen) revealFsControls();
+                  }}
+                  onTouchStart={() => {
+                    setScrubbing(true);
+                    if (isFullscreen) revealFsControls();
+                  }}
+                  onChange={event => {
+                    seekTo(Number(event.target.value));
+                    if (isFullscreen) revealFsControls();
+                  }}
+                  onPointerUp={() => {
+                    setScrubbing(false);
+                    persistPlaybackPosition(true);
+                  }}
+                  onPointerCancel={() => setScrubbing(false)}
+                  onTouchEnd={() => {
+                    setScrubbing(false);
+                    persistPlaybackPosition(true);
+                  }}
+                  onTouchCancel={() => setScrubbing(false)}
+                  onBlur={() => setScrubbing(false)}
                 />
                 <span className="player-time">
                   <span>{formatPlayerClock(currentTime)}</span> / {formatPlayerClock(duration)}
@@ -2067,7 +2164,10 @@ export default function App() {
                   aria-label={muted ? 'เปิดเสียง' : 'ปิดเสียง'}
                   title={muted ? 'เปิดเสียง' : 'ปิดเสียง'}
                   disabled={!ready}
-                  onClick={toggleMute}
+                  onClick={() => {
+                    toggleMute();
+                    if (isFullscreen) revealFsControls();
+                  }}
                 >
                   {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
                 </button>
