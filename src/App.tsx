@@ -14,11 +14,15 @@ import {
   type LucideIcon,
   AlertCircle,
   AudioLines,
+  BookmarkCheck,
+  BookmarkPlus,
   ChevronDown,
   Crosshair,
   FileText,
   FolderOpen,
   Layers3,
+  Library,
+  Loader2,
   ShieldCheck,
   SkipBack,
   SkipForward,
@@ -43,6 +47,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import LibraryModal from './components/LibraryModal';
 import SettingsModal from './components/SettingsModal';
 import {
   OPENROUTER_MODEL_PRESETS,
@@ -65,6 +70,18 @@ import {
   saveSettings,
 } from './utils/srt';
 import {
+  captureVideoThumbnail,
+  deleteLibraryItem,
+  getStorageSummary,
+  listLibraryItems,
+  loadLibraryVideoFile,
+  requestPersistentStorage,
+  saveLibraryItem,
+  updateLastPosition,
+  type LibraryItem,
+  type StorageSummary,
+} from './utils/libraryStorage';
+import {
   extractAudioChunks,
   terminateFFmpeg,
   trimVideoLossless,
@@ -83,6 +100,16 @@ const IDLE: ProcessingProgress = {
   stage: 'idle',
   percent: 0,
   message: '',
+};
+
+const EMPTY_STORAGE_SUMMARY: StorageSummary = {
+  itemCount: 0,
+  totalBytes: 0,
+  opfsCount: 0,
+  idbCount: 0,
+  quotaBytes: null,
+  usageBytes: null,
+  persisted: null,
 };
 
 const PAGE_SIZE = 40;
@@ -384,6 +411,16 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
+  const [librarySummary, setLibrarySummary] =
+    useState<StorageSummary>(EMPTY_STORAGE_SUMMARY);
+  const [libraryLoading, setLibraryLoading] = useState(true);
+  const [activeLibraryId, setActiveLibraryId] = useState<string | null>(null);
+  const [savingLibrary, setSavingLibrary] = useState(false);
+  const [openingLibraryId, setOpeningLibraryId] = useState<string | null>(null);
+  const [deletingLibraryId, setDeletingLibraryId] = useState<string | null>(null);
+
   const [file, setFile] = useState<File | null>(null);
   const [videoURL, setVideoURL] = useState('');
   const [duration, setDuration] = useState(0);
@@ -420,6 +457,16 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const stageRef = useRef<ProcessingStage>('idle');
   const previewEndRef = useRef<number | null>(null);
+  const videoUrlRef = useRef('');
+  const activeLibraryIdRef = useRef<string | null>(null);
+  const pendingRestorePositionRef = useRef<number | null>(null);
+  const lastSavedPositionRef = useRef<{
+    id: string | null;
+    time: number;
+    savedAt: number;
+  }>({ id: null, time: -1, savedAt: 0 });
+
+  activeLibraryIdRef.current = activeLibraryId;
 
   const isProcessing = processing.stage !== 'idle';
   const ready = Boolean(file && videoURL && duration > 0);
@@ -546,20 +593,106 @@ export default function App() {
     [exportCues, exportMode],
   );
 
+  const replaceVideoSource = useCallback((nextFile: File) => {
+    const prevUrl = videoUrlRef.current;
+    if (prevUrl) {
+      URL.revokeObjectURL(prevUrl);
+      videoUrlRef.current = '';
+    }
+
+    const nextUrl = URL.createObjectURL(nextFile);
+    videoUrlRef.current = nextUrl;
+    setFile(nextFile);
+    setVideoURL(nextUrl);
+  }, []);
+
+  const refreshLibrary = useCallback(async (showSpinner = false) => {
+    if (showSpinner) setLibraryLoading(true);
+    try {
+      const [items, summary] = await Promise.all([
+        listLibraryItems(),
+        getStorageSummary(),
+      ]);
+      setLibraryItems(items);
+      setLibrarySummary(summary);
+    } catch {
+      // IndexedDB may be unavailable in strict private contexts.
+    } finally {
+      if (showSpinner) setLibraryLoading(false);
+    }
+  }, []);
+
+  const persistPlaybackPosition = useCallback((force: boolean) => {
+    const id = activeLibraryIdRef.current;
+    const video = videoRef.current;
+    if (!id || !video || !Number.isFinite(video.currentTime)) return;
+
+    const pos = Math.max(0, video.currentTime);
+    const now = Date.now();
+    const last = lastSavedPositionRef.current;
+
+    if (!force) {
+      if (last.id === id && now - last.savedAt < 4500) return;
+      if (last.id === id && Math.abs(pos - last.time) < 0.5) return;
+    } else {
+      if (
+        last.id === id &&
+        Math.abs(pos - last.time) < 0.2 &&
+        now - last.savedAt < 1000
+      ) {
+        return;
+      }
+    }
+
+    lastSavedPositionRef.current = { id, time: pos, savedAt: now };
+
+    void updateLastPosition(id, pos)
+      .then(() => {
+        setLibraryItems(previous =>
+          previous.map(item =>
+            item.id === id ? { ...item, lastPosition: pos } : item,
+          ),
+        );
+      })
+      .catch(() => undefined);
+  }, []);
+
   useEffect(() => {
-    if (!file) return;
+    void requestPersistentStorage();
+    void refreshLibrary(true);
+  }, [refreshLibrary]);
 
-    const url = URL.createObjectURL(file);
+  useEffect(() => {
+    if (libraryOpen) {
+      void refreshLibrary(false);
+    }
+  }, [libraryOpen, refreshLibrary]);
 
-    setVideoURL(url);
+  useEffect(() => {
+    function flushPosition() {
+      if (document.visibilityState === 'hidden') {
+        persistPlaybackPosition(true);
+      }
+    }
+    function handlePageHide() {
+      persistPlaybackPosition(true);
+    }
+
+    document.addEventListener('visibilitychange', flushPosition);
+    window.addEventListener('pagehide', handlePageHide);
 
     return () => {
-      URL.revokeObjectURL(url);
+      document.removeEventListener('visibilitychange', flushPosition);
+      window.removeEventListener('pagehide', handlePageHide);
     };
-  }, [file]);
+  }, [persistPlaybackPosition]);
 
   useEffect(() => {
     return () => {
+      if (videoUrlRef.current) {
+        URL.revokeObjectURL(videoUrlRef.current);
+        videoUrlRef.current = '';
+      }
       abortRef.current?.abort();
       abortRef.current = null;
       terminateFFmpeg();
@@ -639,11 +772,15 @@ export default function App() {
       video.pause();
       video.currentTime = previewEnd;
       setCurrentTime(previewEnd);
+      persistPlaybackPosition(true);
       return;
     }
 
     setCurrentTime(Math.floor(video.currentTime * 30) / 30);
-  }, []);
+    if (!video.paused) {
+      persistPlaybackPosition(false);
+    }
+  }, [persistPlaybackPosition]);
 
   useEffect(() => {
     if (!playing) return;
@@ -771,13 +908,16 @@ export default function App() {
       return;
     }
 
+    persistPlaybackPosition(true);
     videoRef.current?.pause();
     previewEndRef.current = null;
+    pendingRestorePositionRef.current = null;
+    lastSavedPositionRef.current = { id: null, time: -1, savedAt: 0 };
 
     if (playheadRef.current) playheadRef.current.style.transform = 'translateX(0%)';
     setTab('cues');
-    setVideoURL('');
-    setFile(next);
+    setActiveLibraryId(null);
+    replaceVideoSource(next);
     setDuration(0);
     setCurrentTime(0);
     setPlaying(false);
@@ -794,6 +934,156 @@ export default function App() {
     setNotice(null);
   }
 
+  async function handleSaveToLibrary() {
+    if (!file || isProcessing || savingLibrary) return;
+
+    setSavingLibrary(true);
+    try {
+      const video = videoRef.current;
+      const currentPos =
+        video && Number.isFinite(video.currentTime)
+          ? Math.max(0, video.currentTime)
+          : currentTime;
+      const actualDuration =
+        video && Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : duration;
+
+      const existing = activeLibraryId
+        ? libraryItems.find(item => item.id === activeLibraryId)
+        : undefined;
+      const thumbnailDataUrl = captureVideoThumbnail(
+        video,
+        existing?.thumbnailDataUrl ?? '',
+      );
+
+      if (existing) {
+        const updated = await saveLibraryItem({
+          id: existing.id,
+          cues,
+          duration: actualDuration,
+          thumbnailDataUrl,
+          lastPosition: currentPos,
+        });
+        lastSavedPositionRef.current = {
+          id: updated.id,
+          time: updated.lastPosition,
+          savedAt: Date.now(),
+        };
+        await refreshLibrary(false);
+        notify('success', 'อัปเดตซับไตเติลและข้อมูลในคลังเรียบร้อยแล้ว');
+      } else {
+        const saved = await saveLibraryItem({
+          file,
+          title: baseName,
+          duration: actualDuration,
+          cues,
+          thumbnailDataUrl,
+          lastPosition: currentPos,
+        });
+        setActiveLibraryId(saved.id);
+        lastSavedPositionRef.current = {
+          id: saved.id,
+          time: saved.lastPosition,
+          savedAt: Date.now(),
+        };
+        await refreshLibrary(false);
+        notify(
+          'success',
+          `บันทึกลงคลังเรียบร้อยแล้ว (${saved.storageBackend === 'opfs' ? 'OPFS' : 'IndexedDB'})`,
+        );
+      }
+    } catch (error) {
+      notify('error', errorMessage(error));
+    } finally {
+      setSavingLibrary(false);
+    }
+  }
+
+  async function handleOpenLibraryItem(item: LibraryItem) {
+    if (isProcessing || openingLibraryId || deletingLibraryId) return;
+
+    if (
+      !activeLibraryId &&
+      cues.length > 0 &&
+      !window.confirm('เปิดวิดีโอจากคลังและแทนที่คำบรรยายที่ยังไม่บันทึกหรือไม่?')
+    ) {
+      return;
+    }
+
+    setOpeningLibraryId(item.id);
+    try {
+      persistPlaybackPosition(true);
+      const loadedFile = await loadLibraryVideoFile(item.id);
+
+      videoRef.current?.pause();
+      previewEndRef.current = null;
+      pendingRestorePositionRef.current =
+        item.lastPosition > 0 ? item.lastPosition : null;
+      lastSavedPositionRef.current = {
+        id: item.id,
+        time: item.lastPosition,
+        savedAt: Date.now(),
+      };
+
+      if (playheadRef.current) {
+        const ratio =
+          item.duration > 0
+            ? Math.min(1, Math.max(0, item.lastPosition / item.duration))
+            : 0;
+        playheadRef.current.style.transform = `translateX(${ratio * 100}%)`;
+      }
+
+      setTab('cues');
+      setActiveLibraryId(item.id);
+      replaceVideoSource(loadedFile);
+      setDuration(item.duration);
+      setCurrentTime(item.lastPosition);
+      setPlaying(false);
+      setRange({ start: 0, end: item.duration });
+      setTrimmedVideo(null);
+      setTranscriptRange(null);
+      setCues(item.cues.map(cue => ({ ...cue })));
+      setBatchStates({});
+      setSearch('');
+      setPage(0);
+      setShowFiltered(false);
+      setOnlyUntranslated(false);
+      setFollowPlayback(true);
+      setLibraryOpen(false);
+      notify('success', `เปิด "${item.title}" จากคลังแล้ว`);
+    } catch (error) {
+      notify('error', errorMessage(error));
+    } finally {
+      setOpeningLibraryId(null);
+    }
+  }
+
+  async function handleRenameLibraryItem(id: string, nextTitle: string) {
+    await saveLibraryItem({ id, title: nextTitle });
+    await refreshLibrary(false);
+    notify('success', 'เปลี่ยนชื่อเรื่องในคลังแล้ว');
+  }
+
+  async function handleDeleteLibraryItem(id: string) {
+    if (deletingLibraryId) return;
+    setDeletingLibraryId(id);
+    try {
+      await deleteLibraryItem(id);
+      if (activeLibraryIdRef.current === id) {
+        setActiveLibraryId(null);
+        lastSavedPositionRef.current = { id: null, time: -1, savedAt: 0 };
+      }
+      await refreshLibrary(false);
+      notify('success', 'ลบวิดีโอออกจากคลังแล้ว');
+    } catch (error) {
+      notify('error', errorMessage(error));
+      throw error;
+    } finally {
+      setDeletingLibraryId(null);
+    }
+  }
+
   function handleMetadata() {
     const video = videoRef.current;
 
@@ -804,7 +1094,31 @@ export default function App() {
 
     setDuration(video.duration);
     setRange({ start: 0, end: video.duration });
-    setCurrentTime(0);
+
+    const pending = pendingRestorePositionRef.current;
+    pendingRestorePositionRef.current = null;
+
+    if (pending !== null && Number.isFinite(pending) && pending > 0 && pending < video.duration) {
+      const restored = Math.max(0, Math.min(pending, Math.max(0, video.duration - 0.05)));
+      video.currentTime = restored;
+      setCurrentTime(restored);
+      if (playheadRef.current) {
+        const ratio = Math.min(1, Math.max(0, restored / video.duration));
+        playheadRef.current.style.transform = `translateX(${ratio * 100}%)`;
+      }
+      if (activeLibraryIdRef.current) {
+        lastSavedPositionRef.current = {
+          id: activeLibraryIdRef.current,
+          time: restored,
+          savedAt: Date.now(),
+        };
+      }
+    } else {
+      setCurrentTime(0);
+      if (playheadRef.current) {
+        playheadRef.current.style.transform = 'translateX(0%)';
+      }
+    }
   }
 
   function seekTo(seconds: number) {
@@ -1438,6 +1752,17 @@ export default function App() {
         </h1>
 
         <div className="utilities">
+          <button type="button" className="glass-btn library-trigger"
+            aria-label={`คลังวิดีโอ (${libraryItems.length} เรื่อง)`}
+            title="คลังวิดีโอออฟไลน์"
+            disabled={isProcessing}
+            onClick={() => setLibraryOpen(true)}>
+            <Library size={18} />
+            <span>คลังวิดีโอ</span>
+            <b className="library-badge" data-nonempty={libraryItems.length > 0}>
+              {libraryItems.length}
+            </b>
+          </button>
           <label className="model-picker control-glass">
             <Layers3 size={18} />
             <span>{modelOptions.find(model => model.id === settings.openrouterModel)?.label}</span>
@@ -1524,15 +1849,23 @@ export default function App() {
                 <>
                   <video key={videoURL} ref={videoRef} src={videoURL} playsInline controls preload="metadata"
                     onLoadedMetadata={handleMetadata} onTimeUpdate={syncPlayback}
-                    onSeeked={syncPlayback} onPlay={() => setPlaying(true)}
+                    onSeeked={() => {
+                      syncPlayback();
+                      if (videoRef.current?.paused) {
+                        persistPlaybackPosition(true);
+                      }
+                    }}
+                    onPlay={() => setPlaying(true)}
                     onPause={() => {
                       setPlaying(false);
                       previewEndRef.current = null;
                       syncPlayback();
+                      persistPlaybackPosition(true);
                     }}
                     onEnded={() => {
                       setPlaying(false);
                       previewEndRef.current = null;
+                      persistPlaybackPosition(true);
                     }}
                     onError={() => {
                       setPlaying(false);
@@ -1560,10 +1893,35 @@ export default function App() {
               )}
             </div>
 
-            <button type="button" className="glass-btn file-switch" disabled={isProcessing}
-              onClick={() => fileRef.current?.click()}>
-              <FolderOpen size={17} />{file ? 'เปลี่ยนไฟล์' : 'เลือกไฟล์'}
-            </button>
+            <div className="cinema-actions">
+              {file && (
+                <button type="button" className="glass-btn save-library-btn"
+                  data-saved={Boolean(activeLibraryId)}
+                  disabled={isProcessing || savingLibrary}
+                  onClick={() => void handleSaveToLibrary()}>
+                  {savingLibrary ? (
+                    <>
+                      <Loader2 size={16} className="spin" />
+                      กำลังบันทึก...
+                    </>
+                  ) : activeLibraryId ? (
+                    <>
+                      <BookmarkCheck size={17} />
+                      อัปเดตในคลัง
+                    </>
+                  ) : (
+                    <>
+                      <BookmarkPlus size={17} />
+                      บันทึกลงคลัง
+                    </>
+                  )}
+                </button>
+              )}
+              <button type="button" className="glass-btn file-switch" disabled={isProcessing}
+                onClick={() => fileRef.current?.click()}>
+                <FolderOpen size={17} />{file ? 'เปลี่ยนไฟล์' : 'เลือกไฟล์'}
+              </button>
+            </div>
 
             <div className="cinema-foot">
               {file && (
@@ -1832,6 +2190,20 @@ export default function App() {
       </footer>
       <SettingsModal isOpen={settingsOpen} settings={settings}
         onClose={() => setSettingsOpen(false)} onSave={commitSettings} />
+      <LibraryModal
+        isOpen={libraryOpen}
+        onClose={() => setLibraryOpen(false)}
+        items={libraryItems}
+        summary={librarySummary}
+        activeLibraryId={activeLibraryId}
+        loading={libraryLoading}
+        openingId={openingLibraryId}
+        deletingId={deletingLibraryId}
+        disabled={isProcessing || savingLibrary}
+        onOpenItem={handleOpenLibraryItem}
+        onRenameItem={handleRenameLibraryItem}
+        onDeleteItem={handleDeleteLibraryItem}
+      />
     </div>
   );
 }
