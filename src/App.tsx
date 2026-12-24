@@ -109,6 +109,7 @@ import {
   captureVideoThumbnail,
   deleteLibraryItem,
   estimateDeviceStorage,
+  formatLibrarySaveError,
   getStorageSummary,
   listLibraryItems,
   loadLibraryVideoFile,
@@ -597,6 +598,7 @@ export default function App() {
   const [libraryLoading, setLibraryLoading] = useState(true);
   const [activeLibraryId, setActiveLibraryId] = useState<string | null>(null);
   const [savingLibrary, setSavingLibrary] = useState(false);
+  const [saveLibraryPercent, setSaveLibraryPercent] = useState<number | null>(null);
   const [openingLibraryId, setOpeningLibraryId] = useState<string | null>(null);
   const [deletingLibraryId, setDeletingLibraryId] = useState<string | null>(null);
   const [libraryError, setLibraryError] = useState<string | null>(null);
@@ -1566,6 +1568,7 @@ export default function App() {
     if (!file || isProcessing || savingLibrary) return;
 
     setSavingLibrary(true);
+    setSaveLibraryPercent(null);
     try {
       const video = videoRef.current;
       const currentPos =
@@ -1601,6 +1604,7 @@ export default function App() {
         await refreshLibrary(false);
         notify('success', 'อัปเดตซับไตเติลและข้อมูลในคลังเรียบร้อยแล้ว');
       } else {
+        setSaveLibraryPercent(0);
         const saved = await saveLibraryItem({
           file,
           title: baseName,
@@ -1608,6 +1612,9 @@ export default function App() {
           cues,
           thumbnailDataUrl,
           lastPosition: currentPos,
+          onProgress: progress => {
+            setSaveLibraryPercent(progress.percent);
+          },
         });
         setActiveLibraryId(saved.id);
         lastSavedPositionRef.current = {
@@ -1622,9 +1629,10 @@ export default function App() {
         );
       }
     } catch (error) {
-      notify('error', errorMessage(error));
+      notify('error', formatLibrarySaveError(error, file.size));
     } finally {
       setSavingLibrary(false);
+      setSaveLibraryPercent(null);
     }
   }
 
@@ -3529,7 +3537,9 @@ export default function App() {
                     {savingLibrary ? (
                       <>
                         <Loader2 size={16} className="spin" />
-                        กำลังบันทึก...
+                        {saveLibraryPercent !== null
+                          ? `กำลังบันทึก ${saveLibraryPercent}%...`
+                          : 'กำลังบันทึก...'}
                       </>
                     ) : activeLibraryId ? (
                       <>

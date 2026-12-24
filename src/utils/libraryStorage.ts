@@ -21,6 +21,12 @@ export interface LibraryItem {
   opfsPath?: string[];
 }
 
+export interface SaveLibraryProgress {
+  writtenBytes: number;
+  totalBytes: number;
+  percent: number;
+}
+
 export interface SaveLibraryItemInput {
   id?: string;
   title?: string;
@@ -30,6 +36,7 @@ export interface SaveLibraryItemInput {
   thumbnailDataUrl?: string;
   lastPosition?: number;
   replaceVideo?: boolean;
+  onProgress?: (progress: SaveLibraryProgress) => void;
 }
 
 export interface StorageSummary {
@@ -81,34 +88,108 @@ const ITEMS_STORE = 'items';
 const VIDEO_BLOBS_STORE = 'videoBlobs';
 const OPFS_DIR_NAME = 'zh-th-substudio-videos';
 const OPFS_WRITE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB slices to keep iPadOS RAM low
+const IDB_FALLBACK_MAX_BYTES = 150 * 1024 * 1024; // Never stuff >150 MB blobs into IndexedDB on Safari
+const QUOTA_HEADROOM_BYTES = 50 * 1024 * 1024; // Reserve 50 MB safety margin
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 let persistRequested = false;
 
+function extractErrorInfo(error: unknown): { name: string; message: string } {
+  if (error instanceof DOMException) {
+    return {
+      name: error.name || 'DOMException',
+      message: error.message.trim(),
+    };
+  }
+  if (error instanceof Error) {
+    return {
+      name: error.name || 'Error',
+      message: error.message.trim(),
+    };
+  }
+  if (error && typeof error === 'object') {
+    const name =
+      'name' in error ? String((error as { name?: unknown }).name ?? '').trim() : '';
+    const message =
+      'message' in error
+        ? String((error as { message?: unknown }).message ?? '').trim()
+        : '';
+    return { name: name || 'Error', message };
+  }
+  if (typeof error === 'string') {
+    return { name: 'Error', message: error.trim() };
+  }
+  return { name: 'Error', message: '' };
+}
+
 function isQuotaError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
-  const name = 'name' in error ? String((error as { name?: unknown }).name) : '';
-  const message =
-    'message' in error ? String((error as { message?: unknown }).message) : '';
+  const { name, message } = extractErrorInfo(error);
   return (
     name === 'QuotaExceededError' ||
     name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
-    /quota/i.test(message)
+    /quota|disk full|no space/i.test(message)
   );
 }
 
-function toFriendlyStorageError(error: unknown, fallback: string): Error {
+function createNamedError(name: string, message: string): Error {
+  const err = new Error(message);
+  err.name = name || 'Error';
+  return err;
+}
+
+function toFriendlyStorageError(
+  error: unknown,
+  fallback: string,
+  fileSize?: number,
+): Error {
+  const info = extractErrorInfo(error);
+
   if (isQuotaError(error)) {
-    return new Error(
-      'พื้นที่จัดเก็บในอุปกรณ์หรือ Safari ไม่เพียงพอสำหรับบันทึกวิดีโอนี้ กรุณาลบเรื่องเก่าในคลังแล้วลองใหม่',
+    if (info.message && /QuotaExceededError/.test(info.message)) {
+      return createNamedError('QuotaExceededError', info.message);
+    }
+    const sizeText =
+      typeof fileSize === 'number' && fileSize > 0
+        ? `ขนาด ${formatLibrarySize(fileSize)}`
+        : 'นี้';
+    return createNamedError(
+      'QuotaExceededError',
+      `พื้นที่เก็บข้อมูลของ Safari ไม่พอสำหรับไฟล์${sizeText} (QuotaExceededError)`,
     );
   }
 
-  if (error instanceof Error && error.message.trim()) {
-    return error;
+  if (info.message) {
+    return createNamedError(info.name, info.message);
   }
 
-  return new Error(fallback);
+  if (info.name && info.name !== 'Error') {
+    return createNamedError(info.name, `${fallback} (${info.name})`);
+  }
+
+  return createNamedError('Error', fallback);
+}
+
+export function formatLibrarySaveError(error: unknown, fileSize?: number): string {
+  const info = extractErrorInfo(error);
+
+  if (isQuotaError(error)) {
+    if (info.message && /QuotaExceededError/.test(info.message)) {
+      return info.message;
+    }
+    const sizeText =
+      typeof fileSize === 'number' && fileSize > 0
+        ? `ขนาด ${formatLibrarySize(fileSize)}`
+        : 'นี้';
+    return `พื้นที่เก็บข้อมูลของ Safari ไม่พอสำหรับไฟล์${sizeText} (QuotaExceededError)`;
+  }
+
+  if (info.message.startsWith('บันทึกไม่สำเร็จ:')) {
+    return info.message;
+  }
+
+  const label = info.name || 'Error';
+  const detail = info.message || 'ไม่สามารถบันทึกไฟล์ลงพื้นที่จัดเก็บได้';
+  return `บันทึกไม่สำเร็จ: ${label} — ${detail}`;
 }
 
 function generateItemId(): string {
@@ -419,9 +500,150 @@ function opfsFileName(id: string): string {
   return `${id}.bin`;
 }
 
-async function tryWriteVideoToOpfs(id: string, file: File): Promise<boolean> {
+async function assertStorageQuotaForFile(file: File): Promise<void> {
+  if (file.size <= 0) return;
+
+  const { quotaBytes, usageBytes } = await estimateDeviceStorage();
+  if (quotaBytes === null || usageBytes === null) return;
+
+  const availableBytes = Math.max(0, quotaBytes - usageBytes);
+  const requiredBytes = file.size + QUOTA_HEADROOM_BYTES;
+
+  if (availableBytes < requiredBytes) {
+    throw createNamedError(
+      'QuotaExceededError',
+      `พื้นที่เก็บข้อมูลของ Safari ไม่พอสำหรับไฟล์ขนาด ${formatLibrarySize(file.size)} (เหลือพื้นที่ว่างประมาณ ${formatLibrarySize(availableBytes)} จากโควต้า ${formatLibrarySize(quotaBytes)} · ต้องเผื่ออย่างน้อย 50 MB) (QuotaExceededError)`,
+    );
+  }
+}
+
+type OpfsWorkerResponse =
+  | {
+      type: 'progress';
+      writtenBytes: number;
+      totalBytes: number;
+      percent: number;
+    }
+  | {
+      type: 'done';
+      writtenBytes: number;
+    }
+  | {
+      type: 'error';
+      errorName: string;
+      errorMessage: string;
+    };
+
+function writeVideoToOpfsViaWorker(
+  id: string,
+  file: File,
+  onProgress?: (progress: SaveLibraryProgress) => void,
+): Promise<void> {
+  if (typeof Worker === 'undefined') {
+    return Promise.reject(
+      createNamedError('NotSupportedError', 'เบราว์เซอร์ไม่รองรับ Web Worker'),
+    );
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    let worker: Worker;
+    try {
+      worker = new Worker(
+        new URL('../workers/opfsWriter.worker.ts', import.meta.url),
+        { type: 'module' },
+      );
+    } catch (error) {
+      reject(toFriendlyStorageError(error, 'ไม่สามารถเริ่มต้น OPFS Writer Worker ได้', file.size));
+      return;
+    }
+
+    let settled = false;
+    const cleanup = () => {
+      worker.onmessage = null;
+      worker.onerror = null;
+      worker.onmessageerror = null;
+      worker.terminate();
+    };
+
+    worker.onmessage = (event: MessageEvent<OpfsWorkerResponse>) => {
+      const msg = event.data;
+      if (!msg) return;
+
+      if (msg.type === 'progress') {
+        onProgress?.({
+          writtenBytes: msg.writtenBytes,
+          totalBytes: msg.totalBytes,
+          percent: msg.percent,
+        });
+        return;
+      }
+
+      if (msg.type === 'done') {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+        return;
+      }
+
+      if (msg.type === 'error') {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const err = createNamedError(
+          msg.errorName || 'OpfsWriteError',
+          msg.errorMessage || 'เขียนไฟล์ลง OPFS ไม่สำเร็จ',
+        );
+        reject(toFriendlyStorageError(err, 'เขียนไฟล์ลง OPFS ไม่สำเร็จ', file.size));
+      }
+    };
+
+    worker.onerror = event => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const message = event.message?.trim() || 'เกิดข้อผิดพลาดใน OPFS Writer Worker';
+      reject(createNamedError('WorkerError', message));
+    };
+
+    worker.onmessageerror = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(
+        createNamedError('DataCloneError', 'ส่งข้อมูลไฟล์เข้า OPFS Writer Worker ไม่สำเร็จ'),
+      );
+    };
+
+    try {
+      worker.postMessage({
+        dirName: OPFS_DIR_NAME,
+        fileName: opfsFileName(id),
+        file,
+        chunkSize: OPFS_WRITE_CHUNK_BYTES,
+      });
+    } catch (error) {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(toFriendlyStorageError(error, 'ส่งไฟล์ไปยัง OPFS Writer Worker ไม่สำเร็จ', file.size));
+      }
+    }
+  });
+}
+
+async function tryWriteVideoToOpfsMainThread(
+  id: string,
+  file: File,
+  onProgress?: (progress: SaveLibraryProgress) => void,
+): Promise<{ ok: boolean; error?: Error }> {
   const dir = await getOpfsVideoDirectory(true);
-  if (!dir) return false;
+  if (!dir) {
+    return {
+      ok: false,
+      error: createNamedError('NotSupportedError', 'เบราว์เซอร์ไม่รองรับ OPFS'),
+    };
+  }
 
   const entryName = opfsFileName(id);
   let writable: OpfsWritableStream | null = null;
@@ -432,9 +654,14 @@ async function tryWriteVideoToOpfs(id: string, file: File): Promise<boolean> {
     })) as MaybeWritableFileHandle;
 
     if (typeof handle.createWritable !== 'function') {
-      // WebKit on iPadOS main thread may not expose createWritable(); clean up and fall back to IDB.
       await dir.removeEntry(entryName).catch(() => undefined);
-      return false;
+      return {
+        ok: false,
+        error: createNamedError(
+          'NotSupportedError',
+          'Safari ไม่รองรับ FileSystemFileHandle.createWritable() บน main thread',
+        ),
+      };
     }
 
     writable = await handle.createWritable();
@@ -442,28 +669,67 @@ async function tryWriteVideoToOpfs(id: string, file: File): Promise<boolean> {
     if (file.size === 0) {
       await writable.write(new Uint8Array(0));
     } else {
+      let lastReported = 0;
+      onProgress?.({ writtenBytes: 0, totalBytes: file.size, percent: 0 });
       for (let offset = 0; offset < file.size; offset += OPFS_WRITE_CHUNK_BYTES) {
         const end = Math.min(file.size, offset + OPFS_WRITE_CHUNK_BYTES);
         await writable.write(file.slice(offset, end));
+        if (end >= file.size || end - lastReported >= 32 * 1024 * 1024) {
+          lastReported = end;
+          onProgress?.({
+            writtenBytes: end,
+            totalBytes: file.size,
+            percent: Math.min(99, Math.round((end / file.size) * 100)),
+          });
+        }
       }
     }
 
     await writable.close();
     writable = null;
-    return true;
+    onProgress?.({ writtenBytes: file.size, totalBytes: file.size, percent: 100 });
+    return { ok: true };
   } catch (error) {
     if (writable?.abort) {
       await writable.abort().catch(() => undefined);
     }
     await dir.removeEntry(entryName).catch(() => undefined);
 
-    if (isQuotaError(error)) {
-      throw toFriendlyStorageError(error, 'พื้นที่จัดเก็บในอุปกรณ์เต็ม');
+    const friendly = toFriendlyStorageError(error, 'เขียนไฟล์ลง OPFS ไม่สำเร็จ', file.size);
+    if (isQuotaError(friendly)) {
+      throw friendly;
     }
 
-    // Any other OPFS error (e.g., NotSupportedError / SecurityError in WebKit) falls back cleanly to IDB.
-    return false;
+    return { ok: false, error: friendly };
   }
+}
+
+async function tryWriteVideoToOpfs(
+  id: string,
+  file: File,
+  onProgress?: (progress: SaveLibraryProgress) => void,
+): Promise<{ ok: boolean; error?: Error }> {
+  // Primary path: Dedicated Web Worker + createSyncAccessHandle() (required for Safari iPadOS 3–5 GB files).
+  let workerError: Error | undefined;
+  try {
+    await writeVideoToOpfsViaWorker(id, file, onProgress);
+    return { ok: true };
+  } catch (error) {
+    const friendly = toFriendlyStorageError(error, 'เขียนไฟล์ลง OPFS ไม่สำเร็จ', file.size);
+    if (isQuotaError(friendly)) {
+      throw friendly;
+    }
+    workerError = friendly;
+  }
+
+  // Fallback to main-thread createWritable() only if worker path was unsupported.
+  const mainResult = await tryWriteVideoToOpfsMainThread(id, file, onProgress);
+  if (mainResult.ok) return { ok: true };
+
+  return {
+    ok: false,
+    error: workerError ?? mainResult.error,
+  };
 }
 
 async function getOpfsFileHandleByPath(
@@ -731,15 +997,29 @@ export async function saveLibraryItem(
       ? input.duration
       : existing?.duration ?? 0;
 
-  let storageBackend: StorageBackend = 'opfs';
-  const storedInOpfs = await tryWriteVideoToOpfs(id, file);
+  // Pre-check available Safari storage quota (file.size + 50 MB headroom) before writing.
+  await assertStorageQuotaForFile(file);
 
-  if (storedInOpfs) {
+  let storageBackend: StorageBackend = 'opfs';
+  const opfsWrite = await tryWriteVideoToOpfs(id, file, input.onProgress);
+
+  if (opfsWrite.ok) {
     storageBackend = 'opfs';
     if (existing?.storageBackend === 'idb') {
       await removeVideoFromIdb(id).catch(() => undefined);
     }
   } else {
+    // Never fallback to IndexedDB Blob for files > 150 MB (Safari fails/crashes silently on GB blobs).
+    if (file.size > IDB_FALLBACK_MAX_BYTES) {
+      const cause = extractErrorInfo(opfsWrite.error);
+      const causeName = cause.name || 'OpfsWriteError';
+      const causeDetail = cause.message || 'ไม่สามารถเขียนไฟล์ลง OPFS ได้';
+      throw createNamedError(
+        causeName,
+        `ไม่สามารถบันทึกไฟล์ขนาด ${formatLibrarySize(file.size)} ลง OPFS ได้ (${causeDetail}) และระบบไม่ใช้ IndexedDB กับไฟล์ใหญ่เกิน 150 MB เพื่อป้องกัน Safari ล้มเหลว`,
+      );
+    }
+
     storageBackend = 'idb';
     await writeVideoToIdb(id, file, now);
     if (existing?.storageBackend === 'opfs') {
