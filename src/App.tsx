@@ -2,6 +2,7 @@ import {
   memo,
   type CSSProperties,
   type KeyboardEvent,
+  type MouseEvent,
   type PointerEvent,
   type ReactNode,
   type RefObject,
@@ -17,10 +18,13 @@ import {
   AudioLines,
   BookmarkCheck,
   BookmarkPlus,
+  BookOpen,
   ChevronDown,
   Crosshair,
+  FastForward,
   FileText,
   FolderOpen,
+  History,
   Layers3,
   Library,
   Loader2,
@@ -29,6 +33,7 @@ import {
   Minimize,
   Minimize2,
   Pause,
+  Rewind,
   ShieldCheck,
   SkipBack,
   SkipForward,
@@ -55,6 +60,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import GlossaryModal from './components/GlossaryModal';
 import LibraryModal from './components/LibraryModal';
 import SettingsModal from './components/SettingsModal';
 import {
@@ -77,6 +83,22 @@ import {
   parseDisplayTime,
   saveSettings,
 } from './utils/srt';
+import {
+  buildDraftKey,
+  deleteDraftCheckpointByKey,
+  getLatestDraftCheckpoint,
+  loadDraftCheckpoint,
+  saveDraftCheckpoint,
+  type DraftCheckpoint,
+} from './utils/draftStorage';
+import {
+  formatGlossaryForPrompt,
+  getActiveGlossaryPreset,
+  getValidGlossaryEntries,
+  loadGlossaryStore,
+  saveGlossaryStore,
+  type GlossaryStore,
+} from './utils/glossaryStorage';
 import {
   captureVideoThumbnail,
   deleteLibraryItem,
@@ -109,6 +131,60 @@ const IDLE: ProcessingProgress = {
   percent: 0,
   message: '',
 };
+
+const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 2] as const;
+
+const SUB_TUNER_STORAGE_KEY = 'zh_th_substudio_sub_tuner_v1';
+
+interface SubtitleTunerSettings {
+  offsetNormal: number;
+  offsetFullscreen: number;
+  scale: number;
+  bgOpacity: number;
+}
+
+const DEFAULT_SUB_TUNER: SubtitleTunerSettings = {
+  offsetNormal: 0,
+  offsetFullscreen: 0,
+  scale: 1,
+  bgOpacity: 94,
+};
+
+function loadSubtitleTuner(): SubtitleTunerSettings {
+  try {
+    const raw = localStorage.getItem(SUB_TUNER_STORAGE_KEY);
+    if (!raw) return DEFAULT_SUB_TUNER;
+    const parsed = JSON.parse(raw) as Partial<SubtitleTunerSettings>;
+    return {
+      offsetNormal:
+        typeof parsed.offsetNormal === 'number' && Number.isFinite(parsed.offsetNormal)
+          ? Math.min(140, Math.max(-10, parsed.offsetNormal))
+          : DEFAULT_SUB_TUNER.offsetNormal,
+      offsetFullscreen:
+        typeof parsed.offsetFullscreen === 'number' && Number.isFinite(parsed.offsetFullscreen)
+          ? Math.min(180, Math.max(-40, parsed.offsetFullscreen))
+          : DEFAULT_SUB_TUNER.offsetFullscreen,
+      scale:
+        typeof parsed.scale === 'number' && Number.isFinite(parsed.scale)
+          ? Math.min(1.6, Math.max(0.7, parsed.scale))
+          : DEFAULT_SUB_TUNER.scale,
+      bgOpacity:
+        typeof parsed.bgOpacity === 'number' && Number.isFinite(parsed.bgOpacity)
+          ? Math.min(100, Math.max(0, Math.round(parsed.bgOpacity)))
+          : DEFAULT_SUB_TUNER.bgOpacity,
+    };
+  } catch {
+    return DEFAULT_SUB_TUNER;
+  }
+}
+
+function saveSubtitleTuner(next: SubtitleTunerSettings): void {
+  try {
+    localStorage.setItem(SUB_TUNER_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage errors in private mode.
+  }
+}
 
 const EMPTY_STORAGE_SUMMARY: StorageSummary = {
   itemCount: 0,
@@ -419,6 +495,12 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
+  const [glossary, setGlossary] = useState<GlossaryStore>(loadGlossaryStore);
+  const [glossaryOpen, setGlossaryOpen] = useState(false);
+
+  const [pendingDraft, setPendingDraft] = useState<DraftCheckpoint | null>(null);
+  const [draftBannerMode, setDraftBannerMode] = useState<'matched' | 'startup'>('matched');
+
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
   const [librarySummary, setLibrarySummary] =
@@ -435,6 +517,15 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
+  const [tunerOpen, setTunerOpen] = useState(false);
+  const [subTuner, setSubTuner] = useState<SubtitleTunerSettings>(loadSubtitleTuner);
+  const [seekHud, setSeekHud] = useState<{
+    side: 'left' | 'right';
+    seconds: number;
+    key: number;
+  } | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fsFit, setFsFit] = useState<'contain' | 'cover'>('contain');
   const [fsControlsVisible, setFsControlsVisible] = useState(true);
@@ -466,7 +557,11 @@ export default function App() {
 
   const cinemaPlayerRef = useRef<HTMLElement>(null);
   const fsHideTimerRef = useRef<number | null>(null);
-  const wakeTapConsumedRef = useRef(false);
+  const tapTimerRef = useRef<number | null>(null);
+  const lastTapRef = useRef<{ time: number; zone: 'left' | 'center' | 'right' } | null>(null);
+  const seekHudTimerRef = useRef<number | null>(null);
+  const draftEditTimerRef = useRef<number | null>(null);
+  const fileStateRef = useRef<File | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -483,6 +578,22 @@ export default function App() {
   }>({ id: null, time: -1, savedAt: 0 });
 
   activeLibraryIdRef.current = activeLibraryId;
+  fileStateRef.current = file;
+
+  const activeGlossaryPreset = useMemo(
+    () => getActiveGlossaryPreset(glossary),
+    [glossary],
+  );
+
+  const glossaryValidCount = useMemo(
+    () => getValidGlossaryEntries(activeGlossaryPreset).length,
+    [activeGlossaryPreset],
+  );
+
+  const glossaryPrompt = useMemo(
+    () => formatGlossaryForPrompt(glossary),
+    [glossary],
+  );
 
   const clearFsHideTimer = useCallback(() => {
     if (fsHideTimerRef.current !== null) {
@@ -494,16 +605,16 @@ export default function App() {
   const revealFsControls = useCallback(() => {
     setFsControlsVisible(true);
     clearFsHideTimer();
-    if (isFullscreen && playing && !scrubbing) {
+    if (isFullscreen && playing && !scrubbing && !speedMenuOpen && !tunerOpen) {
       fsHideTimerRef.current = window.setTimeout(() => {
         setFsControlsVisible(false);
         fsHideTimerRef.current = null;
       }, 2500);
     }
-  }, [clearFsHideTimer, isFullscreen, playing, scrubbing]);
+  }, [clearFsHideTimer, isFullscreen, playing, scrubbing, speedMenuOpen, tunerOpen]);
 
   useEffect(() => {
-    if (!isFullscreen || !playing || scrubbing) {
+    if (!isFullscreen || !playing || scrubbing || speedMenuOpen || tunerOpen) {
       clearFsHideTimer();
       setFsControlsVisible(true);
       return;
@@ -516,7 +627,37 @@ export default function App() {
     }, 2500);
 
     return clearFsHideTimer;
-  }, [isFullscreen, playing, scrubbing, clearFsHideTimer]);
+  }, [isFullscreen, playing, scrubbing, speedMenuOpen, tunerOpen, clearFsHideTimer]);
+
+  useEffect(() => {
+    saveSubtitleTuner(subTuner);
+  }, [subTuner]);
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate, videoURL]);
+
+  useEffect(() => {
+    let disposed = false;
+    void getLatestDraftCheckpoint().then(draft => {
+      if (disposed || !draft || fileStateRef.current) return;
+      setPendingDraft(draft);
+      setDraftBannerMode('startup');
+    });
+    return () => {
+      disposed = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (tapTimerRef.current !== null) window.clearTimeout(tapTimerRef.current);
+      if (seekHudTimerRef.current !== null) window.clearTimeout(seekHudTimerRef.current);
+      if (draftEditTimerRef.current !== null) window.clearTimeout(draftEditTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     const container = cinemaPlayerRef.current;
@@ -549,6 +690,41 @@ export default function App() {
       container?.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
     };
   }, []);
+
+  const persistDraftSnapshot = useCallback(
+    (
+      targetFile: File | null,
+      nextCues: SubtitleCue[],
+      nextBatchStates: Record<number, BatchState>,
+      nextRange: TrimRange,
+      nextTranscriptRange: TrimRange | null,
+      nextLibraryId: string | null,
+      nextDuration?: number,
+    ) => {
+      if (!targetFile || nextCues.length === 0) return;
+      const activeList = nextCues.filter(cue => !cue.filteredOut);
+      const translated = activeList.filter(cue => cue.th.trim()).length;
+      const preset = getActiveGlossaryPreset(glossary);
+      const checkpoint: DraftCheckpoint = {
+        key: buildDraftKey(targetFile.name, targetFile.size),
+        fileName: targetFile.name,
+        fileSize: targetFile.size,
+        duration: nextDuration ?? duration,
+        range: { ...nextRange },
+        transcriptRange: nextTranscriptRange ? { ...nextTranscriptRange } : null,
+        cues: nextCues.map(cue => ({ ...cue })),
+        batchStates: { ...nextBatchStates },
+        glossaryPresetId: glossary.enabled ? preset.id : null,
+        glossaryPresetName: glossary.enabled ? preset.name : '',
+        libraryId: nextLibraryId,
+        translatedCount: translated,
+        activeCount: activeList.length,
+        updatedAt: Date.now(),
+      };
+      void saveDraftCheckpoint(checkpoint);
+    },
+    [duration, glossary],
+  );
 
   const isProcessing = processing.stage !== 'idle';
   const ready = Boolean(file && videoURL && duration > 0);
@@ -967,6 +1143,93 @@ export default function App() {
     }
   }
 
+  function commitGlossary(next: GlossaryStore) {
+    saveGlossaryStore(next);
+    setGlossary(next);
+    const preset = getActiveGlossaryPreset(next);
+    const count = getValidGlossaryEntries(preset).length;
+    notify(
+      'success',
+      next.enabled
+        ? `บันทึกและเปิดใช้พจนานุกรม "${preset.name}" (${count} รายการ)`
+        : `บันทึกพจนานุกรม "${preset.name}" แล้ว (ปิดใช้งานอยู่)`,
+    );
+  }
+
+  function applyDraftCheckpoint(draft: DraftCheckpoint, targetDuration?: number) {
+    const validDuration = targetDuration && targetDuration > 0 ? targetDuration : duration;
+    const restoredCues = draft.cues.map(cue => ({ ...cue }));
+    setCues(restoredCues);
+    setBatchStates({ ...draft.batchStates });
+    if (draft.range && draft.range.end > draft.range.start) {
+      if (validDuration > 0) {
+        const clampedStart = Math.max(0, Math.min(draft.range.start, validDuration));
+        const clampedEnd = Math.max(clampedStart, Math.min(draft.range.end, validDuration));
+        if (clampedEnd > clampedStart) {
+          setRange({ start: clampedStart, end: clampedEnd });
+        }
+      } else {
+        setRange({ ...draft.range });
+      }
+    }
+    setTranscriptRange(draft.transcriptRange ? { ...draft.transcriptRange } : null);
+    setSearch('');
+    setPage(0);
+    setShowFiltered(false);
+    setOnlyUntranslated(false);
+    setFollowPlayback(true);
+
+    if (
+      draft.glossaryPresetId &&
+      glossary.presets.some(preset => preset.id === draft.glossaryPresetId)
+    ) {
+      const nextGlossary: GlossaryStore = {
+        ...glossary,
+        enabled: true,
+        activePresetId: draft.glossaryPresetId,
+      };
+      saveGlossaryStore(nextGlossary);
+      setGlossary(nextGlossary);
+    }
+
+    setPendingDraft(null);
+    const activeTotal = restoredCues.filter(c => !c.filteredOut).length;
+    const translatedTotal = restoredCues.filter(c => !c.filteredOut && c.th.trim()).length;
+    setTab(translatedTotal < activeTotal ? 'batches' : 'cues');
+    notify(
+      'success',
+      `กู้คืนงานค้างแล้ว (แปลแล้ว ${translatedTotal}/${activeTotal} บรรทัด)`,
+    );
+  }
+
+  async function handleResumeDraft() {
+    if (!pendingDraft) return;
+    const draft = pendingDraft;
+
+    if (draftBannerMode === 'startup' && !file) {
+      if (draft.libraryId) {
+        const libItem = libraryItems.find(item => item.id === draft.libraryId);
+        if (libItem) {
+          await handleOpenLibraryItem(libItem, draft);
+          return;
+        }
+      }
+      fileRef.current?.click();
+      notify('info', `กรุณาเลือกไฟล์ "${draft.fileName}" เพื่อทำต่อจากจุดค้าง`);
+      return;
+    }
+
+    applyDraftCheckpoint(draft);
+  }
+
+  function handleDiscardDraft() {
+    if (!pendingDraft) return;
+    const key = pendingDraft.key;
+    setPendingDraft(null);
+    void deleteDraftCheckpointByKey(key);
+    notify('info', 'ล้างงานค้างเรียบร้อยแล้ว เริ่มงานใหม่ได้เลย');
+  }
+
   function selectFile(next: File) {
     if (abortRef.current) return;
 
@@ -999,6 +1262,9 @@ export default function App() {
     if (playheadRef.current) playheadRef.current.style.transform = 'translateX(0%)';
     setTab('cues');
     setActiveLibraryId(null);
+    setPendingDraft(null);
+    setSpeedMenuOpen(false);
+    setTunerOpen(false);
     replaceVideoSource(next);
     setDuration(0);
     setCurrentTime(0);
@@ -1014,6 +1280,17 @@ export default function App() {
     setOnlyUntranslated(false);
     setFollowPlayback(true);
     setNotice(null);
+
+    void loadDraftCheckpoint(next.name, next.size).then(draft => {
+      if (
+        draft &&
+        fileStateRef.current?.name === next.name &&
+        fileStateRef.current?.size === next.size
+      ) {
+        setPendingDraft(draft);
+        setDraftBannerMode('matched');
+      }
+    });
   }
 
   async function handleSaveToLibrary() {
@@ -1082,10 +1359,14 @@ export default function App() {
     }
   }
 
-  async function handleOpenLibraryItem(item: LibraryItem) {
+  async function handleOpenLibraryItem(
+    item: LibraryItem,
+    autoResumeDraft?: DraftCheckpoint,
+  ) {
     if (isProcessing || openingLibraryId || deletingLibraryId) return;
 
     if (
+      !autoResumeDraft &&
       !activeLibraryId &&
       cues.length > 0 &&
       !window.confirm('เปิดวิดีโอจากคลังและแทนที่คำบรรยายที่ยังไม่บันทึกหรือไม่?')
@@ -1118,6 +1399,9 @@ export default function App() {
 
       setTab('cues');
       setActiveLibraryId(item.id);
+      setPendingDraft(null);
+      setSpeedMenuOpen(false);
+      setTunerOpen(false);
       replaceVideoSource(loadedFile);
       setDuration(item.duration);
       setCurrentTime(item.lastPosition);
@@ -1133,7 +1417,32 @@ export default function App() {
       setOnlyUntranslated(false);
       setFollowPlayback(true);
       setLibraryOpen(false);
-      notify('success', `เปิด "${item.title}" จากคลังแล้ว`);
+
+      if (autoResumeDraft) {
+        applyDraftCheckpoint(autoResumeDraft, item.duration);
+      } else {
+        notify('success', `เปิด "${item.title}" จากคลังแล้ว`);
+        void loadDraftCheckpoint(loadedFile.name, loadedFile.size).then(draft => {
+          if (
+            !draft ||
+            fileStateRef.current?.name !== loadedFile.name ||
+            fileStateRef.current?.size !== loadedFile.size
+          ) {
+            return;
+          }
+          const itemTranslated = item.cues.filter(
+            cue => !cue.filteredOut && cue.th.trim(),
+          ).length;
+          if (
+            item.cues.length === 0 ||
+            draft.translatedCount !== itemTranslated ||
+            draft.updatedAt > item.updatedAt
+          ) {
+            setPendingDraft(draft);
+            setDraftBannerMode('matched');
+          }
+        });
+      }
     } catch (error) {
       notify('error', errorMessage(error));
     } finally {
@@ -1174,8 +1483,13 @@ export default function App() {
       return;
     }
 
+    video.playbackRate = playbackRate;
     setDuration(video.duration);
-    setRange({ start: 0, end: video.duration });
+    setRange(previous =>
+      previous.end > previous.start && previous.end <= video.duration
+        ? previous
+        : { start: 0, end: video.duration },
+    );
 
     const pending = pendingRestorePositionRef.current;
     pendingRestorePositionRef.current = null;
@@ -1305,6 +1619,97 @@ export default function App() {
         notify('error', 'ไม่สามารถเปิดโหมดเต็มจอได้');
       }
     }
+  }
+
+  function selectPlaybackRate(rate: number) {
+    setPlaybackRate(rate);
+    if (videoRef.current) {
+      videoRef.current.playbackRate = rate;
+    }
+    setSpeedMenuOpen(false);
+    if (isFullscreen) revealFsControls();
+  }
+
+  function handleVideoTap(event: MouseEvent<HTMLVideoElement>) {
+    if (!ready) return;
+
+    if (speedMenuOpen || tunerOpen) {
+      setSpeedMenuOpen(false);
+      setTunerOpen(false);
+      if (isFullscreen) revealFsControls();
+      return;
+    }
+
+    const rect = event.currentTarget.getBoundingClientRect();
+    const relX = rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0.5;
+    const zone: 'left' | 'center' | 'right' =
+      relX < 0.3 ? 'left' : relX > 0.7 ? 'right' : 'center';
+    const now = Date.now();
+    const prevTap = lastTapRef.current;
+
+    if (
+      zone !== 'center' &&
+      prevTap &&
+      prevTap.zone === zone &&
+      now - prevTap.time < 320
+    ) {
+      if (tapTimerRef.current !== null) {
+        window.clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
+      }
+      lastTapRef.current = { time: now, zone };
+
+      const delta = zone === 'left' ? -10 : 10;
+      const nextTime = (videoRef.current?.currentTime ?? currentTime) + delta;
+      seekTo(nextTime);
+      persistPlaybackPosition(true);
+
+      setSeekHud(previous => ({
+        side: zone,
+        seconds: previous && previous.side === zone ? previous.seconds + 10 : 10,
+        key: (previous?.key ?? 0) + 1,
+      }));
+      if (seekHudTimerRef.current !== null) {
+        window.clearTimeout(seekHudTimerRef.current);
+      }
+      seekHudTimerRef.current = window.setTimeout(() => {
+        setSeekHud(null);
+        seekHudTimerRef.current = null;
+      }, 760);
+      return;
+    }
+
+    const runSingleTap = () => {
+      if (isFullscreen) {
+        if (!fsControlsVisible) {
+          revealFsControls();
+        } else {
+          void togglePlayback();
+          revealFsControls();
+        }
+      } else {
+        void togglePlayback();
+      }
+    };
+
+    if (zone === 'center') {
+      if (tapTimerRef.current !== null) {
+        window.clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
+      }
+      lastTapRef.current = null;
+      runSingleTap();
+      return;
+    }
+
+    lastTapRef.current = { time: now, zone };
+    if (tapTimerRef.current !== null) {
+      window.clearTimeout(tapTimerRef.current);
+    }
+    tapTimerRef.current = window.setTimeout(() => {
+      tapTimerRef.current = null;
+      runSingleTap();
+    }, 260);
   }
 
   function updateRange(key: keyof TrimRange, value: number) {
@@ -1509,8 +1914,27 @@ export default function App() {
     sourceCues: SubtitleCue[],
     signal: AbortSignal,
     report: ProgressCallback,
+    options?: {
+      onlyMissing?: boolean;
+      targetFile?: File | null;
+      targetRange?: TrimRange;
+      targetTranscriptRange?: TrimRange | null;
+      targetLibraryId?: string | null;
+    },
   ) {
     if (signal.aborted) return;
+
+    const onlyMissing = Boolean(options?.onlyMissing);
+    const targetFile = options?.targetFile !== undefined ? options.targetFile : file;
+    const targetRange = options?.targetRange ?? range;
+    const targetTranscriptRange =
+      options?.targetTranscriptRange !== undefined
+        ? options.targetTranscriptRange
+        : transcriptRange;
+    const targetLibraryId =
+      options?.targetLibraryId !== undefined
+        ? options.targetLibraryId
+        : activeLibraryIdRef.current;
 
     const plan = buildTranslationBatches(sourceCues, settings.batchSize);
 
@@ -1519,15 +1943,35 @@ export default function App() {
       return;
     }
 
+    const expected = onlyMissing
+      ? plan.batches.reduce(
+          (total, batch) => total + batch.filter(cue => !cue.th.trim()).length,
+          0,
+        )
+      : plan.batches.reduce((total, batch) => total + batch.length, 0);
+
+    if (onlyMissing && expected === 0) {
+      notify('info', 'แปลครบทุกบรรทัดแล้ว ไม่มีบรรทัดที่ค้างอยู่');
+      return;
+    }
+
     let failed = 0;
     let received = 0;
+    let workingCues = sourceCues.map(cue => ({ ...cue }));
+    const workingBatchStates: Record<number, BatchState> = onlyMissing
+      ? { ...batchStates }
+      : {};
 
-    setBatchStates({});
+    if (!onlyMissing) {
+      setBatchStates({});
+    }
 
     report({
       stage: 'translating',
       percent: 0,
-      message: 'กำลังเตรียมชุดคำแปล',
+      message: onlyMissing
+        ? `กำลังเตรียมแปลต่อเฉพาะบรรทัดที่ค้าง (${expected} บรรทัด)`
+        : 'กำลังเตรียมชุดคำแปล',
     });
 
     await translateAllBatches(
@@ -1539,38 +1983,59 @@ export default function App() {
 
           if (state.status === 'error') failed += 1;
 
+          workingBatchStates[state.batchIndex] = state;
           setBatchStates(previous => ({
             ...previous,
             [state.batchIndex]: state,
           }));
+
+          if (state.status === 'done' || state.status === 'error') {
+            persistDraftSnapshot(
+              targetFile,
+              workingCues,
+              workingBatchStates,
+              targetRange,
+              targetTranscriptRange,
+              targetLibraryId,
+            );
+          }
         },
 
         onBatchTranslated: (batchIndex, translatedMap) => {
           if (signal.aborted) return;
 
           received += Object.keys(translatedMap).length;
+          workingCues = mergeTranslations(workingCues, batchIndex, translatedMap);
 
           setCues(previous =>
             mergeTranslations(previous, batchIndex, translatedMap),
+          );
+
+          persistDraftSnapshot(
+            targetFile,
+            workingCues,
+            workingBatchStates,
+            targetRange,
+            targetTranscriptRange,
+            targetLibraryId,
           );
         },
 
         onProgress: report,
       },
       signal,
+      {
+        glossaryPrompt,
+        onlyMissing,
+      },
     );
 
     if (signal.aborted) return;
 
-    const expected = plan.batches.reduce(
-      (total, batch) => total + batch.length,
-      0,
-    );
-
     if (failed > 0) {
       notify(
         'error',
-        `แปลแล้ว ${received}/${expected} บรรทัด มี ${failed} ชุดที่ต้องลองใหม่`,
+        `แปลแล้ว ${received}/${expected} บรรทัด มี ${failed} ชุดที่ต้องลองใหม่ (บันทึกงานค้างอัตโนมัติแล้ว)`,
       );
     } else if (received < expected) {
       notify(
@@ -1578,7 +2043,12 @@ export default function App() {
         `ได้รับคำแปล ${received}/${expected} บรรทัด ตรวจสอบชุดที่มีคำแปลไม่ครบ`,
       );
     } else {
-      notify('success', `แปลสำเร็จ ${received} บรรทัด`);
+      notify(
+        'success',
+        onlyMissing
+          ? `แปลต่อส่วนที่ค้างสำเร็จ ${received} บรรทัด`
+          : `แปลสำเร็จ ${received} บรรทัด`,
+      );
     }
   }
 
@@ -1594,7 +2064,9 @@ export default function App() {
 
     const source = file;
     const selection = { ...range };
+    const sourceLibraryId = activeLibraryIdRef.current;
 
+    setPendingDraft(null);
     videoRef.current?.pause();
 
     void runJob('extracting-audio', 'กำลังเตรียมแยกเสียง', async (signal, report) => {
@@ -1631,6 +2103,16 @@ export default function App() {
       setFollowPlayback(true);
       setRelativeTime(true);
 
+      // Auto-save checkpoint right after transcription completes
+      persistDraftSnapshot(
+        source,
+        result,
+        {},
+        selection,
+        selection,
+        sourceLibraryId,
+      );
+
       const count = result.filter(cue => !cue.filteredOut).length;
 
       if (!count) {
@@ -1644,9 +2126,15 @@ export default function App() {
       }
 
       if (withTranslation) {
-        await translateCues(result, signal, report);
+        await translateCues(result, signal, report, {
+          onlyMissing: false,
+          targetFile: source,
+          targetRange: selection,
+          targetTranscriptRange: selection,
+          targetLibraryId: sourceLibraryId,
+        });
       } else {
-        notify('success', `ถอดเสียงสำเร็จ ${count}/${result.length} บรรทัด`);
+        notify('success', `ถอดเสียงสำเร็จ ${count}/${result.length} บรรทัด (บันทึกจุดค้างอัตโนมัติแล้ว)`);
       }
     });
   }
@@ -1664,7 +2152,21 @@ export default function App() {
     void runJob(
       'translating',
       'กำลังเตรียมคำแปล',
-      (signal, report) => translateCues(cues, signal, report),
+      (signal, report) => translateCues(cues, signal, report, { onlyMissing: false }),
+    );
+  }
+
+  function resumeMissingTranslations() {
+    if (!activeCues.length || !ensureKeys(false, true)) return;
+    if (activeCues.length - translatedCount <= 0) {
+      notify('info', 'แปลครบทุกบรรทัดแล้ว ไม่มีบรรทัดที่ค้างอยู่');
+      return;
+    }
+
+    void runJob(
+      'translating',
+      'กำลังแปลต่อเฉพาะบรรทัดที่ค้าง',
+      (signal, report) => translateCues(cues, signal, report, { onlyMissing: true }),
     );
   }
 
@@ -1676,6 +2178,10 @@ export default function App() {
 
     const context =
       batchIndex > 0 ? batches[batchIndex - 1].slice(-3) : [];
+    const targetFile = file;
+    const targetRange = { ...range };
+    const targetTranscriptRange = transcriptRange ? { ...transcriptRange } : null;
+    const targetLibraryId = activeLibraryIdRef.current;
 
     void runJob(
       'translating',
@@ -1701,9 +2207,20 @@ export default function App() {
             context,
             settings,
             signal,
+            glossaryPrompt,
           );
 
           if (signal.aborted) return;
+
+          const nextCues = mergeTranslations(cues, batchIndex, translatedMap);
+          const nextBatchStates: Record<number, BatchState> = {
+            ...batchStates,
+            [batchIndex]: {
+              ...initial,
+              status: 'done',
+              errorMessage: undefined,
+            },
+          };
 
           setCues(previous =>
             mergeTranslations(previous, batchIndex, translatedMap),
@@ -1714,8 +2231,18 @@ export default function App() {
             [batchIndex]: {
               ...initial,
               status: 'done',
+              errorMessage: undefined,
             },
           }));
+
+          persistDraftSnapshot(
+            targetFile,
+            nextCues,
+            nextBatchStates,
+            targetRange,
+            targetTranscriptRange,
+            targetLibraryId,
+          );
 
           const count = Object.keys(translatedMap).length;
 
@@ -1750,11 +2277,33 @@ export default function App() {
   function editCue(id: number, field: 'zh' | 'th', value: string) {
     if (isProcessing) return;
 
-    setCues(previous =>
-      previous.map(cue =>
+    setCues(previous => {
+      const next = previous.map(cue =>
         cue.id === id ? { ...cue, [field]: value } : cue,
-      ),
-    );
+      );
+      if (file) {
+        if (draftEditTimerRef.current !== null) {
+          window.clearTimeout(draftEditTimerRef.current);
+        }
+        const currentFile = file;
+        const currentRange = { ...range };
+        const currentTranscriptRange = transcriptRange ? { ...transcriptRange } : null;
+        const currentLibId = activeLibraryIdRef.current;
+        const currentBatchStates = { ...batchStates };
+        draftEditTimerRef.current = window.setTimeout(() => {
+          draftEditTimerRef.current = null;
+          persistDraftSnapshot(
+            currentFile,
+            next,
+            currentBatchStates,
+            currentRange,
+            currentTranscriptRange,
+            currentLibId,
+          );
+        }, 1000);
+      }
+      return next;
+    });
   }
 
   function reapplyFilter() {
@@ -1910,7 +2459,10 @@ export default function App() {
         {state.errorMessage && <p className="error-text">{state.errorMessage}</p>}
       </article>
     );
-  }), [states, batches, initialStates, isProcessing, settings]);
+  }), [states, batches, initialStates, isProcessing, settings, glossaryPrompt, cues, batchStates, file, range, transcriptRange]);
+
+  const untranslatedCount = Math.max(0, activeCues.length - translatedCount);
+  const activeSubOffset = isFullscreen ? subTuner.offsetFullscreen : subTuner.offsetNormal;
 
   return (
     <div className="studio">
@@ -1940,6 +2492,8 @@ export default function App() {
               videoRef.current?.pause();
               persistPlaybackPosition(true);
               setFiltersOpen(false);
+              setSpeedMenuOpen(false);
+              setTunerOpen(false);
               setLibraryOpen(true);
               window.scrollTo({ top: 0, behavior: 'auto' });
             }}>
@@ -2004,6 +2558,47 @@ export default function App() {
       )}
 
       <div className="studio-view" hidden={libraryOpen}>
+      {pendingDraft && !isProcessing && (
+        <section className="draft-banner primary-glass enter" role="status" aria-label="กู้คืนงานค้างอัตโนมัติ">
+          <div className="draft-banner-info">
+            <span className="draft-banner-icon" aria-hidden="true">
+              <History size={19} />
+            </span>
+            <div className="draft-banner-text">
+              <strong>
+                {draftBannerMode === 'startup'
+                  ? `พบงานค้างล่าสุด "${pendingDraft.fileName}" (แปลแล้ว ${pendingDraft.translatedCount} / ${pendingDraft.activeCount} บรรทัด)`
+                  : `พบงานค้าง (แปลแล้ว ${pendingDraft.translatedCount} / ${pendingDraft.activeCount} บรรทัด)`}
+              </strong>
+              <small>
+                บันทึกจุดค้างอัตโนมัติในอุปกรณ์
+                {pendingDraft.glossaryPresetName
+                  ? ` · พจนานุกรม: ${pendingDraft.glossaryPresetName}`
+                  : ''}
+              </small>
+            </div>
+          </div>
+          <div className="draft-banner-actions">
+            <button
+              type="button"
+              className="glass-btn-primary draft-resume-btn"
+              onClick={() => void handleResumeDraft()}
+            >
+              {draftBannerMode === 'startup' &&
+              !libraryItems.some(item => item.id === pendingDraft.libraryId)
+                ? 'เลือกไฟล์เดิมเพื่อทำต่อ'
+                : 'ทำต่อจากเดิม'}
+            </button>
+            <button
+              type="button"
+              className="glass-btn draft-discard-btn"
+              onClick={handleDiscardDraft}
+            >
+              เริ่มใหม่
+            </button>
+          </div>
+        </section>
+      )}
       <main className="workspace grid grid-cols-1 lg:grid-cols-12">
         <div className="stage lg:col-span-7">
           <section ref={cinemaPlayerRef}
@@ -2012,22 +2607,21 @@ export default function App() {
                 ? `cinema is-fullscreen${fsFit === 'cover' ? ' is-cover' : ''}`
                 : 'cinema enter'
             }
+            style={{
+              '--sub-offset': `${activeSubOffset}px`,
+              '--sub-scale': String(subTuner.scale),
+              '--sub-bg-opacity': String(subTuner.bgOpacity / 100),
+            } as CSSProperties}
             aria-label="วิดีโอต้นฉบับ"
             data-drag={dragging}
             data-loaded={!!videoURL}
             data-fullscreen={isFullscreen}
+            data-tuner-open={tunerOpen}
             data-controls-hidden={isFullscreen && !fsControlsVisible}
             onPointerMove={event => {
               if (isFullscreen && event.pointerType !== 'touch') {
                 revealFsControls();
               }
-            }}
-            onPointerDown={event => {
-              if (!isFullscreen) return;
-              if (event.target === videoRef.current && !fsControlsVisible) {
-                wakeTapConsumedRef.current = true;
-              }
-              revealFsControls();
             }}
             onDragOver={event => {
               event.preventDefault();
@@ -2056,14 +2650,7 @@ export default function App() {
               {videoURL ? (
                 <>
                   <video key={videoURL} ref={videoRef} src={videoURL} playsInline muted={muted} preload="metadata"
-                    onClick={() => {
-                      if (wakeTapConsumedRef.current) {
-                        wakeTapConsumedRef.current = false;
-                        return;
-                      }
-                      void togglePlayback();
-                      if (isFullscreen) revealFsControls();
-                    }}
+                    onClick={handleVideoTap}
                     onVolumeChange={event => setMuted(event.currentTarget.muted || event.currentTarget.volume === 0)}
                     onLoadedMetadata={handleMetadata} onTimeUpdate={syncPlayback}
                     onSeeked={() => {
@@ -2095,10 +2682,29 @@ export default function App() {
                       className="cinema-play-overlay"
                       aria-label="เล่นวิดีโอ"
                       disabled={!ready}
-                      onClick={() => void togglePlayback()}
+                      onClick={() => {
+                        void togglePlayback();
+                        if (isFullscreen) revealFsControls();
+                      }}
                     >
                       <Play size={30} fill="currentColor" aria-hidden="true" />
                     </button>
+                  )}
+                  {seekHud && (
+                    <div
+                      key={seekHud.key}
+                      className={`seek-hud seek-hud-${seekHud.side}`}
+                      aria-live="polite"
+                    >
+                      {seekHud.side === 'left' ? (
+                        <Rewind size={22} aria-hidden="true" />
+                      ) : (
+                        <FastForward size={22} aria-hidden="true" />
+                      )}
+                      <span>
+                        {seekHud.side === 'left' ? `-${seekHud.seconds}` : `+${seekHud.seconds}`} วิ
+                      </span>
+                    </div>
                   )}
                   {currentCue && displayMode !== 'off' && (
                     <div className="cinema-captions" key={currentCue.id}>
@@ -2120,6 +2726,157 @@ export default function App() {
                 </button>
               )}
             </div>
+
+            {videoURL && speedMenuOpen && (
+              <div
+                className="player-popover speed-popover primary-glass"
+                role="menu"
+                aria-label="ความเร็วการเล่นวิดีโอ"
+                onPointerDown={event => {
+                  event.stopPropagation();
+                  if (isFullscreen) revealFsControls();
+                }}
+              >
+                <div className="popover-head">
+                  <span>ความเร็ว</span>
+                  <button
+                    type="button"
+                    className="popover-close"
+                    aria-label="ปิดเมนูความเร็ว"
+                    onClick={() => setSpeedMenuOpen(false)}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+                <div className="speed-options">
+                  {PLAYBACK_SPEEDS.map(rate => (
+                    <button
+                      key={rate}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={playbackRate === rate}
+                      className={`speed-option${playbackRate === rate ? ' is-selected' : ''}`}
+                      onClick={() => selectPlaybackRate(rate)}
+                    >
+                      {rate}x
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {videoURL && tunerOpen && (
+              <div
+                className="player-popover tuner-popover primary-glass"
+                role="dialog"
+                aria-label="ปรับซับเรียลไทม์"
+                onPointerDown={event => {
+                  event.stopPropagation();
+                  if (isFullscreen) revealFsControls();
+                }}
+              >
+                <div className="popover-head">
+                  <div className="tuner-head-title">
+                    <SlidersHorizontal size={15} aria-hidden="true" />
+                    <span>ปรับซับเรียลไทม์</span>
+                    <em className="tuner-mode-tag">{isFullscreen ? 'เต็มจอ' : 'จอปกติ'}</em>
+                  </div>
+                  <div className="tuner-head-actions">
+                    <button
+                      type="button"
+                      className="tuner-reset-btn"
+                      onClick={() =>
+                        setSubTuner(previous => ({
+                          ...DEFAULT_SUB_TUNER,
+                          offsetNormal: isFullscreen
+                            ? previous.offsetNormal
+                            : DEFAULT_SUB_TUNER.offsetNormal,
+                          offsetFullscreen: isFullscreen
+                            ? DEFAULT_SUB_TUNER.offsetFullscreen
+                            : previous.offsetFullscreen,
+                        }))
+                      }
+                    >
+                      <RotateCcw size={13} aria-hidden="true" />
+                      รีเซ็ต
+                    </button>
+                    <button
+                      type="button"
+                      className="popover-close"
+                      aria-label="ปิดตัวปรับซับ"
+                      onClick={() => setTunerOpen(false)}
+                    >
+                      <X size={15} />
+                    </button>
+                  </div>
+                </div>
+
+                <label className="tuner-row">
+                  <div className="tuner-row-label">
+                    <span>ความสูงกล่องซับ</span>
+                    <b>{activeSubOffset >= 0 ? `+${activeSubOffset}` : activeSubOffset} px</b>
+                  </div>
+                  <input
+                    type="range"
+                    className="tuner-slider"
+                    min={isFullscreen ? -40 : -10}
+                    max={isFullscreen ? 180 : 140}
+                    step={2}
+                    value={activeSubOffset}
+                    onChange={event => {
+                      const val = Number(event.target.value);
+                      setSubTuner(previous =>
+                        isFullscreen
+                          ? { ...previous, offsetFullscreen: val }
+                          : { ...previous, offsetNormal: val },
+                      );
+                    }}
+                  />
+                </label>
+
+                <label className="tuner-row">
+                  <div className="tuner-row-label">
+                    <span>ขนาดตัวอักษรซับ</span>
+                    <b>{Math.round(subTuner.scale * 100)}%</b>
+                  </div>
+                  <input
+                    type="range"
+                    className="tuner-slider"
+                    min={0.7}
+                    max={1.6}
+                    step={0.05}
+                    value={subTuner.scale}
+                    onChange={event =>
+                      setSubTuner(previous => ({
+                        ...previous,
+                        scale: Number(event.target.value),
+                      }))
+                    }
+                  />
+                </label>
+
+                <label className="tuner-row">
+                  <div className="tuner-row-label">
+                    <span>ความทึบพื้นหลังซับ</span>
+                    <b>{subTuner.bgOpacity}%</b>
+                  </div>
+                  <input
+                    type="range"
+                    className="tuner-slider"
+                    min={0}
+                    max={100}
+                    step={2}
+                    value={subTuner.bgOpacity}
+                    onChange={event =>
+                      setSubTuner(previous => ({
+                        ...previous,
+                        bgOpacity: Number(event.target.value),
+                      }))
+                    }
+                  />
+                </label>
+              </div>
+            )}
 
             {videoURL && (
               <div
@@ -2181,6 +2938,36 @@ export default function App() {
                 <span className="player-time">
                   <span>{formatPlayerClock(currentTime)}</span> / {formatPlayerClock(duration)}
                 </span>
+                <button
+                  type="button"
+                  className={`player-btn player-speed-btn${playbackRate !== 1 || speedMenuOpen ? ' is-active' : ''}`}
+                  aria-label={`ความเร็ววิดีโอ ${playbackRate}x`}
+                  aria-expanded={speedMenuOpen}
+                  title="ความเร็วการเล่น"
+                  disabled={!ready}
+                  onClick={() => {
+                    setTunerOpen(false);
+                    setSpeedMenuOpen(previous => !previous);
+                    if (isFullscreen) revealFsControls();
+                  }}
+                >
+                  {playbackRate}x
+                </button>
+                <button
+                  type="button"
+                  className={`player-btn player-tuner-btn${tunerOpen ? ' is-active' : ''}`}
+                  aria-label="ปรับซับเรียลไทม์"
+                  aria-expanded={tunerOpen}
+                  title="ปรับซับ"
+                  disabled={!ready}
+                  onClick={() => {
+                    setSpeedMenuOpen(false);
+                    setTunerOpen(previous => !previous);
+                    if (isFullscreen) revealFsControls();
+                  }}
+                >
+                  <SlidersHorizontal size={17} />
+                </button>
                 <button
                   type="button"
                   className="player-btn"
@@ -2446,9 +3233,70 @@ export default function App() {
                     <span>{settings.batchSize} บรรทัด/ชุด</span>
                     <span>บริบท 3 บรรทัด</span>
                     <span>{settings.tonePreset}</span>
+                    {glossary.enabled && glossaryValidCount > 0 && (
+                      <span className="chip-accent">
+                        พจนานุกรม: {activeGlossaryPreset.name} ({glossaryValidCount})
+                      </span>
+                    )}
                   </div>
-                  <button type="button" className="glass-btn-primary" disabled={!activeCues.length || isProcessing}
-                    onClick={translateAll}><Languages size={20} />แปลทุกชุด</button>
+                  <div className="batch-action-stack">
+                    {translatedCount > 0 && untranslatedCount > 0 ? (
+                      <button
+                        type="button"
+                        className="glass-btn-primary"
+                        disabled={!activeCues.length || isProcessing}
+                        onClick={resumeMissingTranslations}
+                      >
+                        <Languages size={20} />
+                        แปลต่อเฉพาะบรรทัดที่ค้าง ({untranslatedCount})
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="glass-btn-primary"
+                        disabled={!activeCues.length || isProcessing}
+                        onClick={translateAll}
+                      >
+                        <Languages size={20} />
+                        แปลทุกชุด
+                      </button>
+                    )}
+                    <div className="batch-secondary-actions">
+                      {translatedCount > 0 && untranslatedCount > 0 ? (
+                        <button
+                          type="button"
+                          className="glass-btn"
+                          disabled={!activeCues.length || isProcessing}
+                          onClick={translateAll}
+                        >
+                          <RotateCcw size={16} />
+                          แปลทุกชุดใหม่
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="glass-btn"
+                          disabled={!activeCues.length || isProcessing || untranslatedCount === 0}
+                          onClick={resumeMissingTranslations}
+                        >
+                          <History size={16} />
+                          แปลต่อเฉพาะที่ค้าง
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={`glass-btn glossary-trigger-btn${glossary.enabled && glossaryValidCount > 0 ? ' is-active' : ''}`}
+                        disabled={isProcessing}
+                        onClick={() => setGlossaryOpen(true)}
+                      >
+                        <BookOpen size={16} />
+                        <span>พจนานุกรมชื่อ</span>
+                        {glossaryValidCount > 0 && (
+                          <b className="glossary-count-pill">{glossaryValidCount}</b>
+                        )}
+                      </button>
+                    </div>
+                  </div>
                 </div>
                 <div className="scroll-area batch-list">
                   {states.length ? batchRows : (
@@ -2539,6 +3387,13 @@ export default function App() {
         onOpenItem={handleOpenLibraryItem}
         onRenameItem={handleRenameLibraryItem}
         onDeleteItem={handleDeleteLibraryItem}
+      />
+
+      <GlossaryModal
+        isOpen={glossaryOpen}
+        store={glossary}
+        onClose={() => setGlossaryOpen(false)}
+        onSave={commitGlossary}
       />
 
       <SettingsModal isOpen={settingsOpen} settings={settings}
