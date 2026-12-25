@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { AudioLines, Check, Languages, ShieldCheck, Download, Eye, EyeOff, RotateCcw, Settings2, Upload, X } from 'lucide-react';
 import {
   DEFAULT_SETTINGS,
@@ -35,7 +35,7 @@ export function SettingsModal(props: SettingsModalProps) {
     setVisible(false);
     if (!rendered) return;
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const timer = window.setTimeout(() => setRendered(false), reduced ? 0 : 340);
+    const timer = window.setTimeout(() => setRendered(false), reduced ? 0 : 460);
     return () => window.clearTimeout(timer);
   }, [props.isOpen, rendered]);
 
@@ -197,7 +197,7 @@ function SettingsDialog({
       <div ref={scroll} className="scroll-area sheet-scroll">
         <div className="sheet-groups" key={tab}>
           {tab === 0 && <>
-            <section className="setting-group" style={{ '--stagger-i': 0 } as CSSProperties}>
+            <section className="setting-group">
               <h3><AudioLines size={19} />Groq <small>ถอดเสียง</small></h3>
               <div className="glass-label">
                 <label htmlFor="groq-key">Groq API Key</label>
@@ -223,7 +223,7 @@ function SettingsDialog({
                   onChange={e => update({ groqPrompt: e.target.value })} />
               </label>
             </section>
-            <section className="setting-group" style={{ '--stagger-i': 1 } as CSSProperties}>
+            <section className="setting-group">
               <h3><Languages size={19} />OpenRouter <small>แปลภาษา</small></h3>
               <div className="glass-label">
                 <label htmlFor="router-key">OpenRouter API Key</label>
@@ -249,7 +249,7 @@ function SettingsDialog({
                   onChange={e => update({ openrouterModel: e.target.value })} placeholder="provider/model-name" />
               </label>
             </section>
-            <section className="setting-group" style={{ '--stagger-i': 2 } as CSSProperties}>
+            <section className="setting-group">
               <h3><ShieldCheck size={19} />ผู้ให้บริการและความเป็นส่วนตัว</h3>
               <label className="glass-toggle">Zero Data Retention (ZDR)
                 <input type="checkbox" role="switch" checked={draft.providerConfig.zeroDataRetention}
@@ -265,7 +265,7 @@ function SettingsDialog({
               <p className="subtext">API Keys จัดเก็บในเบราว์เซอร์โดยไม่มีการเข้ารหัส โปรดใช้บนอุปกรณ์ส่วนตัว</p>
             </section>
           </>}
-          {tab === 1 && <section className="setting-group" style={{ '--stagger-i': 0 } as CSSProperties}>
+          {tab === 1 && <section className="setting-group">
             <label className="glass-label">Tone Preset
               <select className="glass-input" value={draft.tonePreset}
                 onChange={e => update({ tonePreset: e.target.value as TonePreset })}>
@@ -283,7 +283,7 @@ function SettingsDialog({
                 value={batch} onChange={e => setBatch(e.target.value)} />
             </label>
           </section>}
-          {tab === 1 && <section className="setting-group" style={{ '--stagger-i': 1 } as CSSProperties}>
+          {tab === 1 && <section className="setting-group">
             <div className="prompt-head">
               <label htmlFor="system-prompt" className="text-sm font-medium">System Prompt</label>
               <button type="button" className="glass-btn" onClick={() => update({ customSystemPrompt: DEFAULT_SYSTEM_PROMPT })}>
@@ -294,7 +294,7 @@ function SettingsDialog({
               spellCheck={false} value={draft.customSystemPrompt} onChange={e => update({ customSystemPrompt: e.target.value })} />
           </section>}
           {tab === 2 && <>
-            <section className="setting-group" style={{ '--stagger-i': 0 } as CSSProperties}>
+            <section className="setting-group">
               <label className="glass-toggle">Hallucination Filter
                 <input type="checkbox" role="switch" checked={draft.enableHallucinationFilter}
                   onChange={e => update({ enableHallucinationFilter: e.target.checked })} />
@@ -312,7 +312,7 @@ function SettingsDialog({
                 <textarea className="glass-input" rows={9} spellCheck={false} value={blacklist} onChange={e => setBlacklist(e.target.value)} />
               </label>
             </section>
-            <section className="setting-group" style={{ '--stagger-i': 1 } as CSSProperties}>
+            <section className="setting-group">
               <h3><ShieldCheck size={19} />สำรองการตั้งค่า</h3>
               <label className="glass-toggle">รวม API Keys ในไฟล์ JSON ที่ไม่ได้เข้ารหัส
                 <input type="checkbox" role="switch" checked={includeKeys} onChange={e => setIncludeKeys(e.target.checked)} />

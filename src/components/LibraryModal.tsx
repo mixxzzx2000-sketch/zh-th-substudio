@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -772,7 +772,7 @@ function LibraryPage({
           </div>
         ) : (
           <div className="library-grid">
-            {items.map((item, index) => {
+            {items.map(item => {
               const isActive = item.id === activeLibraryId;
               const isOpening = openingId === item.id;
               const isDeleting = deletingId === item.id;
@@ -809,7 +809,6 @@ function LibraryPage({
                   key={item.id}
                   className="library-card"
                   data-active={isActive}
-                  style={{ '--stagger-i': Math.min(index, 7) } as CSSProperties}
                 >
                   <div className="library-thumb-wrap">
                     {item.thumbnailDataUrl ? (

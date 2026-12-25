@@ -799,14 +799,6 @@ export default function App() {
   }, [playbackRate, videoURL]);
 
   useEffect(() => {
-    if (typeof document === 'undefined') return;
-    document.documentElement.dataset.playing = playing ? 'true' : 'false';
-    return () => {
-      document.documentElement.dataset.playing = 'false';
-    };
-  }, [playing]);
-
-  useEffect(() => {
     syncTimeDom(currentTimeRef.current, duration);
   }, [duration, videoURL, syncTimeDom]);
 
@@ -3265,7 +3257,6 @@ export default function App() {
         key={state.batchIndex}
         className="batch-row"
         data-status={incomplete ? 'partial' : state.status}
-        style={{ '--stagger-i': Math.min(state.batchIndex, 7) } as CSSProperties}
       >
         <div className="batch-line">
           <div>
@@ -3567,8 +3558,7 @@ export default function App() {
                     style={{
                       opacity: playing ? 0 : ready ? 1 : 0.52,
                       pointerEvents: playing ? 'none' : 'auto',
-                      transform: playing ? 'scale(0.92)' : 'scale(1)',
-                      transition: 'opacity 220ms var(--ease-out-quiet), transform 280ms var(--ease-silk)',
+                      transition: 'opacity 380ms var(--ease-fade)',
                     }}
                     onPointerDown={event => event.stopPropagation()}
                     onClick={event => {
