@@ -61,10 +61,10 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import LibraryModal from './components/LibraryModal';
 import SubtitleRow from './components/SubtitleRow';
 
 const GlossaryModal = lazy(() => import('./components/GlossaryModal'));
-const LibraryModal = lazy(() => import('./components/LibraryModal'));
 const SettingsModal = lazy(() => import('./components/SettingsModal'));
 import {
   OPENROUTER_MODEL_PRESETS,
@@ -1204,6 +1204,8 @@ export default function App() {
 
   persistPlaybackPositionRef.current = persistPlaybackPosition;
 
+  const handleCloseLibrary = useCallback(() => setLibraryOpen(false), []);
+
   useEffect(() => {
     void requestPersistentStorage();
     void refreshLibrary(true);
@@ -1211,7 +1213,7 @@ export default function App() {
 
   useEffect(() => {
     if (libraryOpen) {
-      void refreshLibrary(false, true);
+      void refreshLibrary(false, false);
     }
   }, [libraryOpen, refreshLibrary]);
 
@@ -1935,7 +1937,8 @@ export default function App() {
         pendingResumeTimeRef.current = null;
         lastSavedPositionRef.current = { id: null, time: -1, savedAt: 0 };
       }
-      await refreshLibrary(false, true);
+      setLibraryInspection(null);
+      await refreshLibrary(false, false);
       notify('success', 'ลบวิดีโอออกจากคลังแล้ว');
     } catch (error) {
       notify('error', errorMessage(error));
@@ -4253,32 +4256,43 @@ export default function App() {
       </footer>
       </div>
 
-      <Suspense fallback={null}>
-        {libraryOpen && (
-          <LibraryModal
-            isOpen={libraryOpen}
-            onClose={() => setLibraryOpen(false)}
-            items={libraryItems}
-            summary={librarySummary}
-            storageInspection={libraryInspection}
-            inspectingStorage={inspectingLibraryStorage}
-            activeLibraryId={activeLibraryId}
-            loading={libraryLoading}
-            loadError={libraryError}
-            recovering={recoveringLibrary}
-            purging={purgingLibrary}
-            openingId={openingLibraryId}
-            deletingId={deletingLibraryId}
-            disabled={isProcessing || savingLibrary}
-            onOpenItem={handleOpenLibraryItem}
-            onRenameItem={handleRenameLibraryItem}
-            onDeleteItem={handleDeleteLibraryItem}
-            onInspectStorage={handleInspectLibraryStorage}
-            onRecoverOrphans={handleRecoverLibraryOrphans}
-            onPurgeOrphans={handlePurgeLibraryOrphans}
-          />
-        )}
+      {libraryOpen && (
+        <LibraryModal
+          isOpen={libraryOpen}
+          onClose={handleCloseLibrary}
+          items={libraryItems}
+          summary={librarySummary}
+          storageInspection={libraryInspection}
+          inspectingStorage={inspectingLibraryStorage}
+          activeLibraryId={activeLibraryId}
+          loading={libraryLoading}
+          loadError={libraryError}
+          recovering={recoveringLibrary}
+          purging={purgingLibrary}
+          openingId={openingLibraryId}
+          deletingId={deletingLibraryId}
+          disabled={isProcessing || savingLibrary}
+          onOpenItem={handleOpenLibraryItem}
+          onRenameItem={handleRenameLibraryItem}
+          onDeleteItem={handleDeleteLibraryItem}
+          onInspectStorage={handleInspectLibraryStorage}
+          onRecoverOrphans={handleRecoverLibraryOrphans}
+          onPurgeOrphans={handlePurgeLibraryOrphans}
+        />
+      )}
 
+      <Suspense
+        fallback={
+          glossaryOpen || settingsOpen ? (
+            <div className="toast-anchor" role="status" aria-live="polite">
+              <div className="toast primary-glass">
+                <Loader2 size={18} className="spin" aria-hidden="true" />
+                <p>กำลังโหลดหน้าต่าง...</p>
+              </div>
+            </div>
+          ) : null
+        }
+      >
         {glossaryOpen && (
           <GlossaryModal
             isOpen={glossaryOpen}

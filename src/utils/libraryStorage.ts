@@ -1587,7 +1587,6 @@ interface ScannedOpfsEntry {
   name: string;
   pathSegments: string[];
   pathKey: string;
-  file: File | null;
   size: number;
   lastModified: number;
   unreadable: boolean;
@@ -1739,18 +1738,20 @@ async function collectOpfsFileEntries(): Promise<{
 
         const fileHandle = handle as FileSystemFileHandle;
         try {
-          const file = await fileHandle.getFile();
+          let file: File | null = await fileHandle.getFile();
           const size =
             file && Number.isFinite(file.size) && file.size > 0 ? file.size : 0;
+          const lastModified = file?.lastModified || 0;
+          // Release File reference immediately so Safari GC can reclaim it before scanning the next file.
+          file = null;
           entries.push({
             parentDir: dir,
             handle: fileHandle,
             name,
             pathSegments,
             pathKey,
-            file,
             size,
-            lastModified: file?.lastModified || 0,
+            lastModified,
             unreadable: false,
           });
         } catch {
@@ -1760,13 +1761,13 @@ async function collectOpfsFileEntries(): Promise<{
             name,
             pathSegments,
             pathKey,
-            file: null,
             size: 0,
             lastModified: 0,
             unreadable: true,
           });
           warnings.push(`พบไฟล์ OPFS ที่อ่านข้อมูลไม่ได้: ${pathKey}`);
         }
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
       }
     };
 
@@ -1858,16 +1859,22 @@ async function collectIdbVideoBlobEntries(): Promise<{
       );
     });
 
-    // Inspect one record at a time so multi-GB Blobs are never held together in memory.
-    for (const rawKey of blobKeys) {
+    // Inspect one record at a time with a macrotask yield so multi-GB Blobs never freeze Safari or spike memory.
+    for (let i = 0; i < blobKeys.length; i++) {
+      if (i > 0) {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+      }
+      const rawKey = blobKeys[i];
       const id = typeof rawKey === 'string' ? rawKey : '';
       try {
         const meta = await withLibraryDb(async db => {
           const tx = db.transaction(VIDEO_BLOBS_STORE, 'readonly');
-          const raw = await runIdbRequest<unknown>(
+          let raw: unknown = await runIdbRequest<unknown>(
             tx.objectStore(VIDEO_BLOBS_STORE).get(rawKey),
           );
-          return extractIdbRecordMeta(raw);
+          const extracted = extractIdbRecordMeta(raw);
+          raw = null;
+          return extracted;
         });
 
         entries.push({
@@ -1912,7 +1919,6 @@ async function isOpfsOrphanRecoverableVideo(
 ): Promise<{ recoverable: boolean; ext: string; mime: string }> {
   if (
     entry.unreadable ||
-    !entry.file ||
     entry.size <= MIN_RECOVERABLE_VIDEO_BYTES ||
     isTempSwapFileName(entry.name)
   ) {
@@ -1923,17 +1929,27 @@ async function isOpfsOrphanRecoverableVideo(
     entry.pathSegments,
     entry.name,
   );
-  const detected = await detectVideoContainerMeta(entry.file);
 
-  if (isInManagedDir || entry.name.endsWith('.bin') || detected.isVideoLike) {
-    return {
-      recoverable: true,
-      ext: detected.ext,
-      mime: detected.mime || entry.file.type || 'video/mp4',
-    };
+  let tempFile: File | null = null;
+  try {
+    tempFile = await entry.handle.getFile();
+    const detected = await detectVideoContainerMeta(tempFile);
+    const mime = detected.mime || tempFile.type || 'video/mp4';
+
+    if (isInManagedDir || entry.name.endsWith('.bin') || detected.isVideoLike) {
+      return {
+        recoverable: true,
+        ext: detected.ext,
+        mime,
+      };
+    }
+
+    return { recoverable: false, ext: detected.ext, mime: detected.mime };
+  } catch {
+    return { recoverable: false, ext: 'mp4', mime: 'video/mp4' };
+  } finally {
+    tempFile = null;
   }
-
-  return { recoverable: false, ext: detected.ext, mime: detected.mime };
 }
 
 /**
@@ -2137,7 +2153,7 @@ export async function scanAndRecoverOrphanVideos(): Promise<ScanRecoverOrphansRe
     }
 
     const check = await isOpfsOrphanRecoverableVideo(entry);
-    if (!check.recoverable || !entry.file) {
+    if (!check.recoverable) {
       incompleteCount += 1;
       incompleteBytes += entry.size;
       continue;

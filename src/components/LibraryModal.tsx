@@ -170,6 +170,7 @@ function LibraryPage({
       openingId ||
       deletingId ||
       renamingId ||
+      inspectingStorage ||
       recovering ||
       purging ||
       checkingPurge,
@@ -227,6 +228,37 @@ function LibraryPage({
     } catch (error) {
       setStatusMessage(
         error instanceof Error ? error.message : 'ลบวิดีโอออกจากคลังไม่สำเร็จ',
+      );
+    }
+  }
+
+  async function handleRunInspection() {
+    if (!onInspectStorage || busy) return;
+    setStatusMessage('');
+    setStorageBanner(null);
+    setPurgeConfirm(null);
+    try {
+      const snapshot = await onInspectStorage();
+      const parts: string[] = [
+        `ตรวจสอบแล้ว: OPFS ${snapshot.opfsTotalFiles} ไฟล์ (${formatLibrarySize(snapshot.opfsTotalBytes)}) · IDB ${snapshot.idbTotalBlobs} รายการ (${formatLibrarySize(snapshot.idbTotalBytes)})`,
+      ];
+      if (snapshot.totalOrphanCount > 0) {
+        parts.push(
+          `พบไฟล์ตกค้าง ${snapshot.totalOrphanCount} รายการ (${formatLibrarySize(snapshot.totalOrphanBytes)})`,
+        );
+      } else {
+        parts.push('ไม่พบไฟล์ตกค้าง');
+      }
+      if (snapshot.warnings.length > 0) {
+        parts.push(snapshot.warnings[0]);
+      }
+      setStorageBanner({
+        tone: snapshot.totalOrphanCount > 0 ? 'info' : 'success',
+        text: parts.join(' · '),
+      });
+    } catch (error) {
+      setStatusMessage(
+        error instanceof Error ? error.message : 'ตรวจสอบพื้นที่จัดเก็บไม่สำเร็จ',
       );
     }
   }
@@ -449,7 +481,7 @@ function LibraryPage({
           </div>
         </div>
 
-        {(onRecoverOrphans || onPurgeOrphans) && (
+        {(onInspectStorage || onRecoverOrphans || onPurgeOrphans) && (
           <div
             className="library-summary"
             style={{ maxWidth: '100%', flex: 'none', minWidth: 0 }}
@@ -474,7 +506,7 @@ function LibraryPage({
                     ? `(OPFS: ${storageInspection.opfsTotalFiles} ไฟล์ / IDB: ${storageInspection.idbTotalBlobs} รายการ)`
                     : inspectingStorage
                       ? '(กำลังสแกน OPFS / IDB...)'
-                      : '(ยังไม่ได้สแกน OPFS / IDB)'}
+                      : '(กด “ตรวจสอบพื้นที่” เพื่อสแกน OPFS / IDB)'}
                 </span>
                 {storageInspection && storageInspection.totalOrphanCount > 0 && (
                   <span
@@ -499,6 +531,27 @@ function LibraryPage({
               </div>
 
               <div className="library-summary-pills" style={{ gap: 8 }}>
+                {onInspectStorage && (
+                  <button
+                    type="button"
+                    className="glass-btn library-btn-compact"
+                    disabled={busy}
+                    onClick={() => void handleRunInspection()}
+                  >
+                    {inspectingStorage ? (
+                      <>
+                        <Loader2 size={14} className="spin" aria-hidden="true" />
+                        <span>กำลังตรวจสอบ...</span>
+                      </>
+                    ) : (
+                      <>
+                        <HardDrive size={14} aria-hidden="true" />
+                        <span>ตรวจสอบพื้นที่</span>
+                      </>
+                    )}
+                  </button>
+                )}
+
                 {onRecoverOrphans && (
                   <button
                     type="button"
