@@ -110,15 +110,20 @@ import {
   deleteLibraryItem,
   estimateDeviceStorage,
   formatLibrarySaveError,
+  formatLibrarySize,
   getStorageSummary,
+  inspectLibraryStorage,
   listLibraryItems,
   loadLibraryVideoFile,
-  recoverOrphanedLibraryVideos,
+  purgeOrphanStorage,
   requestPersistentStorage,
   saveLibraryItem,
+  scanAndRecoverOrphanVideos,
   updateLastPosition,
   type LibraryItem,
-  type OrphanRecoveryResult,
+  type LibraryStorageInspection,
+  type PurgeOrphanStorageResult,
+  type ScanRecoverOrphansResult,
   type StorageSummary,
 } from './utils/libraryStorage';
 import {
@@ -603,6 +608,11 @@ export default function App() {
   const [deletingLibraryId, setDeletingLibraryId] = useState<string | null>(null);
   const [libraryError, setLibraryError] = useState<string | null>(null);
   const [recoveringLibrary, setRecoveringLibrary] = useState(false);
+  const [libraryInspection, setLibraryInspection] =
+    useState<LibraryStorageInspection | null>(null);
+  const [inspectingLibraryStorage, setInspectingLibraryStorage] =
+    useState(false);
+  const [purgingLibrary, setPurgingLibrary] = useState(false);
 
   const [file, setFile] = useState<File | null>(null);
   const [videoURL, setVideoURL] = useState('');
@@ -1032,46 +1042,98 @@ export default function App() {
     setVideoURL(nextUrl);
   }, []);
 
-  const refreshLibrary = useCallback(async (showSpinner = false) => {
-    if (showSpinner) setLibraryLoading(true);
-    try {
-      const items = await listLibraryItems();
-      const summary = await getStorageSummary(items);
-      setLibraryItems(items);
-      setLibrarySummary(summary);
-      setLibraryError(null);
-    } catch (error) {
-      const message = errorMessage(error);
-      setLibraryError(message);
-      // Still fetch real device storage usage even if IndexedDB failed to open.
-      const device = await estimateDeviceStorage();
-      setLibrarySummary(previous => ({
-        ...previous,
-        quotaBytes: device.quotaBytes,
-        usageBytes: device.usageBytes,
-        persisted: device.persisted,
-      }));
-    } finally {
-      if (showSpinner) setLibraryLoading(false);
-    }
-  }, []);
-
-  const handleRecoverLibraryOrphans = useCallback(async (): Promise<OrphanRecoveryResult> => {
-    setRecoveringLibrary(true);
-    try {
-      const result = await recoverOrphanedLibraryVideos();
-      await refreshLibrary(false);
-      if (result.recoveredCount > 0) {
-        notify(
-          'success',
-          `กู้คืนวิดีโอตกค้างกลับเข้าคลังแล้ว ${result.recoveredCount} เรื่อง`,
-        );
+  const refreshLibrary = useCallback(
+    async (showSpinner = false, includeInspection = false) => {
+      if (showSpinner) setLibraryLoading(true);
+      if (includeInspection) setInspectingLibraryStorage(true);
+      try {
+        const items = await listLibraryItems();
+        const summary = await getStorageSummary(items);
+        setLibraryItems(items);
+        setLibrarySummary(summary);
+        setLibraryError(null);
+        if (includeInspection) {
+          try {
+            const inspection = await inspectLibraryStorage(items);
+            setLibraryInspection(inspection);
+          } catch {
+            // Keep prior inspection if storage scan fails transiently.
+          }
+        }
+      } catch (error) {
+        const message = errorMessage(error);
+        setLibraryError(message);
+        // Still fetch real device storage usage even if IndexedDB failed to open.
+        const device = await estimateDeviceStorage();
+        setLibrarySummary(previous => ({
+          ...previous,
+          quotaBytes: device.quotaBytes,
+          usageBytes: device.usageBytes,
+          persisted: device.persisted,
+        }));
+      } finally {
+        if (showSpinner) setLibraryLoading(false);
+        if (includeInspection) setInspectingLibraryStorage(false);
       }
-      return result;
-    } finally {
-      setRecoveringLibrary(false);
-    }
-  }, [refreshLibrary]);
+    },
+    [],
+  );
+
+  const handleInspectLibraryStorage =
+    useCallback(async (): Promise<LibraryStorageInspection> => {
+      setInspectingLibraryStorage(true);
+      try {
+        const inspection = await inspectLibraryStorage();
+        setLibraryInspection(inspection);
+        setLibrarySummary(previous => ({
+          ...previous,
+          quotaBytes: inspection.quotaBytes,
+          usageBytes: inspection.usageBytes,
+          persisted: inspection.persisted,
+        }));
+        return inspection;
+      } finally {
+        setInspectingLibraryStorage(false);
+      }
+    }, []);
+
+  const handleRecoverLibraryOrphans =
+    useCallback(async (): Promise<ScanRecoverOrphansResult> => {
+      setRecoveringLibrary(true);
+      try {
+        const result = await scanAndRecoverOrphanVideos();
+        await refreshLibrary(false, true);
+        if (result.recoveredCount > 0) {
+          notify(
+            'success',
+            `กู้คืนวิดีโอตกค้างกลับเข้าคลังแล้ว ${result.recoveredCount} เรื่อง (${formatLibrarySize(result.recoveredBytes)})`,
+          );
+        }
+        return result;
+      } finally {
+        setRecoveringLibrary(false);
+      }
+    }, [refreshLibrary]);
+
+  const handlePurgeLibraryOrphans =
+    useCallback(async (): Promise<PurgeOrphanStorageResult> => {
+      setPurgingLibrary(true);
+      try {
+        const result = await purgeOrphanStorage();
+        await refreshLibrary(false, true);
+        if (result.totalRemovedCount > 0) {
+          notify(
+            'success',
+            `ล้างไฟล์ตกค้างแล้ว ${result.totalRemovedCount} รายการ เคลียร์พื้นที่ได้ ${formatLibrarySize(result.totalFreedBytes)}`,
+          );
+        } else {
+          notify('info', 'ไม่พบไฟล์ตกค้างที่ต้องล้าง');
+        }
+        return result;
+      } finally {
+        setPurgingLibrary(false);
+      }
+    }, [refreshLibrary]);
 
   const persistPlaybackPosition = useCallback((force: boolean) => {
     const id = activeLibraryIdRef.current;
@@ -1115,7 +1177,7 @@ export default function App() {
 
   useEffect(() => {
     if (libraryOpen) {
-      void refreshLibrary(false);
+      void refreshLibrary(false, true);
     }
   }, [libraryOpen, refreshLibrary]);
 
@@ -1746,7 +1808,7 @@ export default function App() {
         setActiveLibraryId(null);
         lastSavedPositionRef.current = { id: null, time: -1, savedAt: 0 };
       }
-      await refreshLibrary(false);
+      await refreshLibrary(false, true);
       notify('success', 'ลบวิดีโอออกจากคลังแล้ว');
     } catch (error) {
       notify('error', errorMessage(error));
@@ -3903,17 +3965,22 @@ export default function App() {
             onClose={() => setLibraryOpen(false)}
             items={libraryItems}
             summary={librarySummary}
+            storageInspection={libraryInspection}
+            inspectingStorage={inspectingLibraryStorage}
             activeLibraryId={activeLibraryId}
             loading={libraryLoading}
             loadError={libraryError}
             recovering={recoveringLibrary}
+            purging={purgingLibrary}
             openingId={openingLibraryId}
             deletingId={deletingLibraryId}
             disabled={isProcessing || savingLibrary}
             onOpenItem={handleOpenLibraryItem}
             onRenameItem={handleRenameLibraryItem}
             onDeleteItem={handleDeleteLibraryItem}
+            onInspectStorage={handleInspectLibraryStorage}
             onRecoverOrphans={handleRecoverLibraryOrphans}
+            onPurgeOrphans={handlePurgeLibraryOrphans}
           />
         )}
 

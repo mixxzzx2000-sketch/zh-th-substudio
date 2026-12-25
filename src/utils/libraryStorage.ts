@@ -73,6 +73,75 @@ export interface OrphanRecoveryResult {
   warnings: string[];
 }
 
+export interface LibraryStorageInspection {
+  opfsSupported: boolean;
+  usageBytes: number | null;
+  quotaBytes: number | null;
+  persisted: boolean | null;
+  libraryItemCount: number;
+  libraryTotalBytes: number;
+  opfsTotalFiles: number;
+  opfsTotalBytes: number;
+  opfsTrackedFiles: number;
+  opfsTrackedBytes: number;
+  opfsOrphanFiles: number;
+  opfsOrphanBytes: number;
+  opfsRecoverableFiles: number;
+  opfsRecoverableBytes: number;
+  opfsIncompleteFiles: number;
+  opfsIncompleteBytes: number;
+  idbTotalBlobs: number;
+  idbTotalBytes: number;
+  idbTrackedBlobs: number;
+  idbTrackedBytes: number;
+  idbOrphanBlobs: number;
+  idbOrphanBytes: number;
+  idbRecoverableBlobs: number;
+  idbRecoverableBytes: number;
+  idbIncompleteBlobs: number;
+  idbIncompleteBytes: number;
+  totalOrphanCount: number;
+  totalOrphanBytes: number;
+  totalRecoverableCount: number;
+  totalRecoverableBytes: number;
+  totalIncompleteCount: number;
+  totalIncompleteBytes: number;
+  unaccountedUsageBytes: number;
+  databases: DiscoveredDatabaseInfo[];
+  warnings: string[];
+}
+
+export interface ScanRecoverOrphansResult {
+  opfsSupported: boolean;
+  opfsFilesFound: number;
+  idbBlobsFound: number;
+  recoveredCount: number;
+  recoveredBytes: number;
+  recoveredOpfsCount: number;
+  recoveredIdbCount: number;
+  recoveredItems: LibraryItem[];
+  incompleteCount: number;
+  incompleteBytes: number;
+  alreadyInLibraryCount: number;
+  databases: DiscoveredDatabaseInfo[];
+  usageBytes: number | null;
+  quotaBytes: number | null;
+  warnings: string[];
+}
+
+export interface PurgeOrphanStorageResult {
+  opfsSupported: boolean;
+  removedOpfsFiles: number;
+  removedOpfsBytes: number;
+  removedIdbBlobs: number;
+  removedIdbBytes: number;
+  totalRemovedCount: number;
+  totalFreedBytes: number;
+  usageBytesBefore: number | null;
+  usageBytesAfter: number | null;
+  warnings: string[];
+}
+
 interface VideoBlobRecord {
   id: string;
   blob: Blob;
@@ -91,6 +160,7 @@ const OPFS_WRITE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB slices for WebKit iPadOS
 const IDB_FALLBACK_MAX_BYTES = 150 * 1024 * 1024; // Never stuff >150 MB blobs into IndexedDB on Safari
 const QUOTA_HEADROOM_BYTES = 50 * 1024 * 1024; // Reserve 50 MB safety margin
 const HIGH_WRITE_QUOTA_HINT_BYTES = 200 * 1024 * 1024; // If write fails after >= 200 MB, likely Safari origin storage cap
+const MIN_RECOVERABLE_VIDEO_BYTES = 1024 * 1024; // 1 MB threshold for recoverable video vs incomplete/broken file
 
 type OpfsStageTag = 'open' | 'read-slice' | 'write' | 'flush';
 
@@ -947,15 +1017,22 @@ async function readVideoFromIdb(
 ): Promise<File | null> {
   return withLibraryDb(async db => {
     const tx = db.transaction(VIDEO_BLOBS_STORE, 'readonly');
-    const record = await runIdbRequest<VideoBlobRecord | undefined>(
+    const raw = await runIdbRequest<VideoBlobRecord | Blob | undefined>(
       tx.objectStore(VIDEO_BLOBS_STORE).get(id),
     );
 
-    if (!record?.blob) return null;
+    if (!raw) return null;
+    if (raw instanceof Blob) {
+      return new File([raw], fallbackFileName || `video_${id.slice(0, 8)}.mp4`, {
+        type: fallbackMimeType || raw.type || 'video/mp4',
+        lastModified: fallbackModified,
+      });
+    }
+    if (!raw.blob) return null;
 
-    return new File([record.blob], fallbackFileName || record.fileName, {
-      type: fallbackMimeType || record.mimeType || record.blob.type || 'video/mp4',
-      lastModified: record.updatedAt || fallbackModified,
+    return new File([raw.blob], fallbackFileName || raw.fileName, {
+      type: fallbackMimeType || raw.mimeType || raw.blob.type || 'video/mp4',
+      lastModified: raw.updatedAt || fallbackModified,
     });
   });
 }
@@ -1410,20 +1487,84 @@ async function listDirectoryHandles(
   return results;
 }
 
-/**
- * Safely scans OPFS (root + managed folder + subdirectories) and IndexedDB videoBlobs
- * for orphaned videos missing from the library index, restoring them as playable items.
- * Strictly non-destructive: NEVER deletes or clears any file or database store.
- */
-export async function recoverOrphanedLibraryVideos(): Promise<OrphanRecoveryResult> {
-  const warnings: string[] = [];
-  const recoveredItems: LibraryItem[] = [];
-  let opfsSupported = false;
-  let opfsFilesFound = 0;
-  let idbOrphansFound = 0;
-  let alreadyInLibraryCount = 0;
+interface ScannedOpfsEntry {
+  parentDir: FileSystemDirectoryHandle;
+  handle: FileSystemFileHandle;
+  name: string;
+  pathSegments: string[];
+  pathKey: string;
+  file: File | null;
+  size: number;
+  lastModified: number;
+  unreadable: boolean;
+}
 
-  // 1. Read-only inspection of IndexedDB databases (when supported by browser).
+interface ScannedIdbBlobEntry {
+  rawKey: IDBValidKey;
+  id: string;
+  hasBlob: boolean;
+  size: number;
+  fileName: string;
+  mimeType: string;
+  updatedAt: number;
+  unreadable: boolean;
+}
+
+function isTempSwapFileName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower.endsWith('.crswap') ||
+    lower.endsWith('.tmp') ||
+    lower.endsWith('.part')
+  );
+}
+
+function buildProtectedLibraryIndex(items: LibraryItem[]): {
+  existingIds: Set<string>;
+  existingOpfsPaths: Set<string>;
+} {
+  const existingIds = new Set<string>();
+  const existingOpfsPaths = new Set<string>();
+
+  for (const item of items) {
+    existingIds.add(item.id);
+    existingOpfsPaths.add(`${OPFS_DIR_NAME}/${opfsFileName(item.id)}`);
+    if (item.opfsPath && item.opfsPath.length > 0) {
+      existingOpfsPaths.add(item.opfsPath.join('/'));
+    }
+  }
+
+  return { existingIds, existingOpfsPaths };
+}
+
+function analyzeOpfsEntryPath(pathSegments: string[], name: string): {
+  isInManagedDir: boolean;
+  isManagedBin: boolean;
+  candidateId: string;
+} {
+  const isInManagedDir =
+    pathSegments.length >= 2 && pathSegments[0] === OPFS_DIR_NAME;
+  const isManagedBin =
+    pathSegments.length === 2 &&
+    pathSegments[0] === OPFS_DIR_NAME &&
+    name.endsWith('.bin');
+  const candidateId = isManagedBin ? name.slice(0, -4) : '';
+  return { isInManagedDir, isManagedBin, candidateId };
+}
+
+function isProtectedOpfsEntry(
+  pathSegments: string[],
+  pathKey: string,
+  name: string,
+  existingIds: Set<string>,
+  existingOpfsPaths: Set<string>,
+): boolean {
+  if (existingOpfsPaths.has(pathKey)) return true;
+  const { candidateId } = analyzeOpfsEntryPath(pathSegments, name);
+  return Boolean(candidateId && existingIds.has(candidateId));
+}
+
+async function listDiscoveredDatabases(): Promise<DiscoveredDatabaseInfo[]> {
   const databases: DiscoveredDatabaseInfo[] = [];
   try {
     const idbFactory = indexedDB as IDBFactory & {
@@ -1443,127 +1584,177 @@ export async function recoverOrphanedLibraryVideos(): Promise<OrphanRecoveryResu
   } catch {
     // Some WebKit contexts do not expose indexedDB.databases().
   }
+  return databases;
+}
 
-  // 2. Load existing library items safely.
-  const existingItems = await listLibraryItems();
-  const existingIds = new Set(existingItems.map(item => item.id));
-  const existingOpfsPaths = new Set(
-    existingItems.map(item =>
-      item.opfsPath && item.opfsPath.length > 0
-        ? item.opfsPath.join('/')
-        : `${OPFS_DIR_NAME}/${opfsFileName(item.id)}`,
-    ),
-  );
+async function collectOpfsFileEntries(): Promise<{
+  opfsSupported: boolean;
+  entries: ScannedOpfsEntry[];
+  warnings: string[];
+}> {
+  const entries: ScannedOpfsEntry[] = [];
+  const warnings: string[] = [];
 
-  // 3. Scan OPFS root and subdirectories without modifying or removing any file.
   if (
-    typeof navigator !== 'undefined' &&
-    typeof navigator.storage?.getDirectory === 'function'
+    typeof navigator === 'undefined' ||
+    typeof navigator.storage?.getDirectory !== 'function'
   ) {
-    opfsSupported = true;
-    try {
-      const root = await navigator.storage.getDirectory();
-
-      const walkDir = async (
-        dir: FileSystemDirectoryHandle,
-        prefix: string[],
-        depth: number,
-      ): Promise<void> => {
-        if (depth > 4) return;
-        let entries: Array<{ name: string; handle: FileSystemHandle }>;
-        try {
-          entries = await listDirectoryHandles(dir);
-        } catch {
-          return;
-        }
-
-        for (const { name, handle } of entries) {
-          const pathSegments = [...prefix, name];
-          if (handle.kind === 'directory') {
-            await walkDir(handle as FileSystemDirectoryHandle, pathSegments, depth + 1);
-            continue;
-          }
-
-          if (handle.kind !== 'file') continue;
-
-          try {
-            const file = await (handle as FileSystemFileHandle).getFile();
-            if (!file || file.size <= 0) continue;
-
-            opfsFilesFound += 1;
-
-            const pathKey = pathSegments.join('/');
-            const isManagedBin =
-              pathSegments.length === 2 &&
-              pathSegments[0] === OPFS_DIR_NAME &&
-              name.endsWith('.bin');
-            const candidateId = isManagedBin ? name.slice(0, -4) : '';
-
-            if (
-              existingOpfsPaths.has(pathKey) ||
-              (candidateId && existingIds.has(candidateId))
-            ) {
-              alreadyInLibraryCount += 1;
-              continue;
-            }
-
-            const detected = await detectVideoContainerMeta(file);
-            if (!isManagedBin && !detected.isVideoLike) {
-              continue;
-            }
-
-            const now = Date.now();
-            const itemId =
-              candidateId && !existingIds.has(candidateId)
-                ? candidateId
-                : generateItemId();
-            const shortTag = itemId.slice(0, 8);
-            const recoveredFileName = isManagedBin
-              ? `วิดีโอกู้คืน_${shortTag}.${detected.ext}`
-              : name;
-            const recoveredTitle = isManagedBin
-              ? `วิดีโอกู้คืน (${shortTag})`
-              : stripExtension(name);
-
-            const recovered: LibraryItem = {
-              id: itemId,
-              title: recoveredTitle,
-              fileName: recoveredFileName,
-              mimeType: detected.mime || file.type || 'video/mp4',
-              size: file.size,
-              duration: 0,
-              cueCount: 0,
-              translatedCount: 0,
-              cues: [],
-              thumbnailDataUrl: '',
-              lastPosition: 0,
-              createdAt: file.lastModified || now,
-              updatedAt: now,
-              storageBackend: 'opfs',
-              opfsPath: pathSegments,
-            };
-
-            await putItem(recovered);
-            existingIds.add(itemId);
-            existingOpfsPaths.add(pathKey);
-            recoveredItems.push(recovered);
-          } catch {
-            warnings.push(`ข้ามไฟล์ OPFS ที่อ่านไม่ได้: ${pathSegments.join('/')}`);
-          }
-        }
-      };
-
-      await walkDir(root, [], 0);
-    } catch (error) {
-      warnings.push(
-        error instanceof Error
-          ? `ไม่สามารถสแกน OPFS ได้: ${error.message}`
-          : 'ไม่สามารถสแกนพื้นที่ OPFS ได้',
-      );
-    }
+    return { opfsSupported: false, entries, warnings };
   }
 
-  // 4. Scan IndexedDB videoBlobs keys for any orphaned video blobs missing from items store.
+  const visitedDirs = new Set<string>();
+  const seenFilePaths = new Set<string>();
+
+  try {
+    const root = await navigator.storage.getDirectory();
+
+    const walkDir = async (
+      dir: FileSystemDirectoryHandle,
+      prefix: string[],
+      depth: number,
+    ): Promise<void> => {
+      if (depth > 8) return;
+      const dirKey = prefix.join('/');
+      if (visitedDirs.has(dirKey)) return;
+      visitedDirs.add(dirKey);
+
+      let dirEntries: Array<{ name: string; handle: FileSystemHandle }>;
+      try {
+        dirEntries = await listDirectoryHandles(dir);
+      } catch {
+        warnings.push(`ไม่สามารถอ่านโฟลเดอร์ OPFS: ${dirKey || '/'}`);
+        return;
+      }
+
+      for (const { name, handle } of dirEntries) {
+        const pathSegments = [...prefix, name];
+        if (handle.kind === 'directory') {
+          await walkDir(
+            handle as FileSystemDirectoryHandle,
+            pathSegments,
+            depth + 1,
+          );
+          continue;
+        }
+
+        if (handle.kind !== 'file') continue;
+
+        const pathKey = pathSegments.join('/');
+        if (seenFilePaths.has(pathKey)) continue;
+        seenFilePaths.add(pathKey);
+
+        const fileHandle = handle as FileSystemFileHandle;
+        try {
+          const file = await fileHandle.getFile();
+          const size =
+            file && Number.isFinite(file.size) && file.size > 0 ? file.size : 0;
+          entries.push({
+            parentDir: dir,
+            handle: fileHandle,
+            name,
+            pathSegments,
+            pathKey,
+            file,
+            size,
+            lastModified: file?.lastModified || 0,
+            unreadable: false,
+          });
+        } catch {
+          entries.push({
+            parentDir: dir,
+            handle: fileHandle,
+            name,
+            pathSegments,
+            pathKey,
+            file: null,
+            size: 0,
+            lastModified: 0,
+            unreadable: true,
+          });
+          warnings.push(`พบไฟล์ OPFS ที่อ่านข้อมูลไม่ได้: ${pathKey}`);
+        }
+      }
+    };
+
+    await walkDir(root, [], 0);
+
+    // Defensive check in case a WebKit quirk omitted the managed subdirectory from root iteration.
+    if (!visitedDirs.has(OPFS_DIR_NAME)) {
+      const managedDir = await root
+        .getDirectoryHandle(OPFS_DIR_NAME, { create: false })
+        .catch(() => null);
+      if (managedDir) {
+        await walkDir(managedDir, [OPFS_DIR_NAME], 1);
+      }
+    }
+  } catch (error) {
+    warnings.push(
+      error instanceof Error
+        ? `ไม่สามารถสแกน OPFS ได้: ${error.message}`
+        : 'ไม่สามารถสแกนพื้นที่ OPFS ได้',
+    );
+  }
+
+  return { opfsSupported: true, entries, warnings };
+}
+
+function extractIdbRecordMeta(raw: unknown): {
+  hasBlob: boolean;
+  size: number;
+  fileName: string;
+  mimeType: string;
+  updatedAt: number;
+} {
+  if (!raw) {
+    return { hasBlob: false, size: 0, fileName: '', mimeType: '', updatedAt: 0 };
+  }
+
+  if (raw instanceof Blob) {
+    const size = Number.isFinite(raw.size) && raw.size > 0 ? raw.size : 0;
+    return {
+      hasBlob: true,
+      size,
+      fileName: '',
+      mimeType: raw.type || '',
+      updatedAt: 0,
+    };
+  }
+
+  if (typeof raw === 'object') {
+    const rec = raw as Partial<VideoBlobRecord>;
+    const blob = rec.blob instanceof Blob ? rec.blob : null;
+    const declaredSize =
+      typeof rec.size === 'number' && Number.isFinite(rec.size) && rec.size > 0
+        ? rec.size
+        : 0;
+    const blobSize =
+      blob && Number.isFinite(blob.size) && blob.size > 0 ? blob.size : 0;
+
+    return {
+      hasBlob: Boolean(blob),
+      size: declaredSize || blobSize,
+      fileName: typeof rec.fileName === 'string' ? rec.fileName : '',
+      mimeType:
+        typeof rec.mimeType === 'string' && rec.mimeType
+          ? rec.mimeType
+          : blob?.type || '',
+      updatedAt:
+        typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt)
+          ? rec.updatedAt
+          : 0,
+    };
+  }
+
+  return { hasBlob: false, size: 0, fileName: '', mimeType: '', updatedAt: 0 };
+}
+
+async function collectIdbVideoBlobEntries(): Promise<{
+  entries: ScannedIdbBlobEntry[];
+  warnings: string[];
+}> {
+  const entries: ScannedIdbBlobEntry[] = [];
+  const warnings: string[] = [];
+
   try {
     const blobKeys = await withLibraryDb(async db => {
       if (!db.objectStoreNames.contains(VIDEO_BLOBS_STORE)) return [];
@@ -1573,45 +1764,43 @@ export async function recoverOrphanedLibraryVideos(): Promise<OrphanRecoveryResu
       );
     });
 
-    for (const key of blobKeys) {
-      if (typeof key !== 'string' || !key) continue;
-      if (existingIds.has(key)) {
-        alreadyInLibraryCount += 1;
-        continue;
-      }
+    // Inspect one record at a time so multi-GB Blobs are never held together in memory.
+    for (const rawKey of blobKeys) {
+      const id = typeof rawKey === 'string' ? rawKey : '';
+      try {
+        const meta = await withLibraryDb(async db => {
+          const tx = db.transaction(VIDEO_BLOBS_STORE, 'readonly');
+          const raw = await runIdbRequest<unknown>(
+            tx.objectStore(VIDEO_BLOBS_STORE).get(rawKey),
+          );
+          return extractIdbRecordMeta(raw);
+        });
 
-      const record = await withLibraryDb(async db => {
-        const tx = db.transaction(VIDEO_BLOBS_STORE, 'readonly');
-        return runIdbRequest<VideoBlobRecord | undefined>(
-          tx.objectStore(VIDEO_BLOBS_STORE).get(key),
+        entries.push({
+          rawKey,
+          id,
+          hasBlob: meta.hasBlob,
+          size: meta.size,
+          fileName: meta.fileName,
+          mimeType: meta.mimeType,
+          updatedAt: meta.updatedAt,
+          unreadable: false,
+        });
+      } catch {
+        entries.push({
+          rawKey,
+          id,
+          hasBlob: false,
+          size: 0,
+          fileName: '',
+          mimeType: '',
+          updatedAt: 0,
+          unreadable: true,
+        });
+        warnings.push(
+          `พบรายการ videoBlobs ใน IndexedDB ที่อ่านไม่ได้ (${String(rawKey)})`,
         );
-      });
-
-      if (!record?.blob || (record.size <= 0 && record.blob.size <= 0)) continue;
-
-      idbOrphansFound += 1;
-      const now = Date.now();
-      const rawName = record.fileName || `วิดีโอกู้คืน_${key.slice(0, 8)}.mp4`;
-      const recovered: LibraryItem = {
-        id: key,
-        title: stripExtension(rawName),
-        fileName: rawName,
-        mimeType: record.mimeType || record.blob.type || 'video/mp4',
-        size: record.size || record.blob.size,
-        duration: 0,
-        cueCount: 0,
-        translatedCount: 0,
-        cues: [],
-        thumbnailDataUrl: '',
-        lastPosition: 0,
-        createdAt: record.updatedAt || now,
-        updatedAt: now,
-        storageBackend: 'idb',
-      };
-
-      await putItem(recovered);
-      existingIds.add(key);
-      recoveredItems.push(recovered);
+      }
     }
   } catch (error) {
     warnings.push(
@@ -1621,18 +1810,484 @@ export async function recoverOrphanedLibraryVideos(): Promise<OrphanRecoveryResu
     );
   }
 
+  return { entries, warnings };
+}
+
+async function isOpfsOrphanRecoverableVideo(
+  entry: ScannedOpfsEntry,
+): Promise<{ recoverable: boolean; ext: string; mime: string }> {
+  if (
+    entry.unreadable ||
+    !entry.file ||
+    entry.size <= MIN_RECOVERABLE_VIDEO_BYTES ||
+    isTempSwapFileName(entry.name)
+  ) {
+    return { recoverable: false, ext: 'mp4', mime: 'video/mp4' };
+  }
+
+  const { isInManagedDir } = analyzeOpfsEntryPath(
+    entry.pathSegments,
+    entry.name,
+  );
+  const detected = await detectVideoContainerMeta(entry.file);
+
+  if (isInManagedDir || entry.name.endsWith('.bin') || detected.isVideoLike) {
+    return {
+      recoverable: true,
+      ext: detected.ext,
+      mime: detected.mime || entry.file.type || 'video/mp4',
+    };
+  }
+
+  return { recoverable: false, ext: detected.ext, mime: detected.mime };
+}
+
+/**
+ * Read-only inspection of StorageManager usage/quota, recursive OPFS files,
+ * and IndexedDB videoBlobs store, separating tracked library videos from orphans.
+ * Strictly read-only: NEVER creates, modifies, or deletes any data.
+ */
+export async function inspectLibraryStorage(
+  preloadedItems?: LibraryItem[],
+): Promise<LibraryStorageInspection> {
+  const existingItems = preloadedItems ?? (await listLibraryItems());
+  const { existingIds, existingOpfsPaths } =
+    buildProtectedLibraryIndex(existingItems);
+
+  let libraryTotalBytes = 0;
+  for (const item of existingItems) {
+    if (Number.isFinite(item.size) && item.size > 0) {
+      libraryTotalBytes += item.size;
+    }
+  }
+
+  const [device, opfsScan, idbScan, databases] = await Promise.all([
+    estimateDeviceStorage(),
+    collectOpfsFileEntries(),
+    collectIdbVideoBlobEntries(),
+    listDiscoveredDatabases(),
+  ]);
+
+  const warnings = [...opfsScan.warnings, ...idbScan.warnings];
+
+  let opfsTotalFiles = 0;
+  let opfsTotalBytes = 0;
+  let opfsTrackedFiles = 0;
+  let opfsTrackedBytes = 0;
+  let opfsOrphanFiles = 0;
+  let opfsOrphanBytes = 0;
+  let opfsRecoverableFiles = 0;
+  let opfsRecoverableBytes = 0;
+  let opfsIncompleteFiles = 0;
+  let opfsIncompleteBytes = 0;
+
+  for (const entry of opfsScan.entries) {
+    opfsTotalFiles += 1;
+    opfsTotalBytes += entry.size;
+
+    if (
+      isProtectedOpfsEntry(
+        entry.pathSegments,
+        entry.pathKey,
+        entry.name,
+        existingIds,
+        existingOpfsPaths,
+      )
+    ) {
+      opfsTrackedFiles += 1;
+      opfsTrackedBytes += entry.size;
+      continue;
+    }
+
+    opfsOrphanFiles += 1;
+    opfsOrphanBytes += entry.size;
+
+    const check = await isOpfsOrphanRecoverableVideo(entry);
+    if (check.recoverable) {
+      opfsRecoverableFiles += 1;
+      opfsRecoverableBytes += entry.size;
+    } else {
+      opfsIncompleteFiles += 1;
+      opfsIncompleteBytes += entry.size;
+    }
+  }
+
+  let idbTotalBlobs = 0;
+  let idbTotalBytes = 0;
+  let idbTrackedBlobs = 0;
+  let idbTrackedBytes = 0;
+  let idbOrphanBlobs = 0;
+  let idbOrphanBytes = 0;
+  let idbRecoverableBlobs = 0;
+  let idbRecoverableBytes = 0;
+  let idbIncompleteBlobs = 0;
+  let idbIncompleteBytes = 0;
+
+  for (const entry of idbScan.entries) {
+    idbTotalBlobs += 1;
+    idbTotalBytes += entry.size;
+
+    if (entry.id && existingIds.has(entry.id)) {
+      idbTrackedBlobs += 1;
+      idbTrackedBytes += entry.size;
+      continue;
+    }
+
+    idbOrphanBlobs += 1;
+    idbOrphanBytes += entry.size;
+
+    if (
+      !entry.unreadable &&
+      entry.id &&
+      entry.hasBlob &&
+      entry.size > MIN_RECOVERABLE_VIDEO_BYTES
+    ) {
+      idbRecoverableBlobs += 1;
+      idbRecoverableBytes += entry.size;
+    } else {
+      idbIncompleteBlobs += 1;
+      idbIncompleteBytes += entry.size;
+    }
+  }
+
+  const totalOrphanCount = opfsOrphanFiles + idbOrphanBlobs;
+  const totalOrphanBytes = opfsOrphanBytes + idbOrphanBytes;
+  const totalRecoverableCount = opfsRecoverableFiles + idbRecoverableBlobs;
+  const totalRecoverableBytes = opfsRecoverableBytes + idbRecoverableBytes;
+  const totalIncompleteCount = opfsIncompleteFiles + idbIncompleteBlobs;
+  const totalIncompleteBytes = opfsIncompleteBytes + idbIncompleteBytes;
+  const accountedBytes = opfsTotalBytes + idbTotalBytes;
+  const unaccountedUsageBytes =
+    device.usageBytes !== null
+      ? Math.max(0, device.usageBytes - accountedBytes)
+      : 0;
+
+  return {
+    opfsSupported: opfsScan.opfsSupported,
+    usageBytes: device.usageBytes,
+    quotaBytes: device.quotaBytes,
+    persisted: device.persisted,
+    libraryItemCount: existingItems.length,
+    libraryTotalBytes,
+    opfsTotalFiles,
+    opfsTotalBytes,
+    opfsTrackedFiles,
+    opfsTrackedBytes,
+    opfsOrphanFiles,
+    opfsOrphanBytes,
+    opfsRecoverableFiles,
+    opfsRecoverableBytes,
+    opfsIncompleteFiles,
+    opfsIncompleteBytes,
+    idbTotalBlobs,
+    idbTotalBytes,
+    idbTrackedBlobs,
+    idbTrackedBytes,
+    idbOrphanBlobs,
+    idbOrphanBytes,
+    idbRecoverableBlobs,
+    idbRecoverableBytes,
+    idbIncompleteBlobs,
+    idbIncompleteBytes,
+    totalOrphanCount,
+    totalOrphanBytes,
+    totalRecoverableCount,
+    totalRecoverableBytes,
+    totalIncompleteCount,
+    totalIncompleteBytes,
+    unaccountedUsageBytes,
+    databases,
+    warnings,
+  };
+}
+
+/**
+ * Safely scans OPFS (root + managed folder + subdirectories) and IndexedDB videoBlobs
+ * for orphaned videos (> 1 MB) missing from the library index, restoring them as playable items
+ * while counting remaining broken/incomplete (< 1 MB) files.
+ * Strictly non-destructive: NEVER deletes or clears any file or database store.
+ */
+export async function scanAndRecoverOrphanVideos(): Promise<ScanRecoverOrphansResult> {
+  const existingItems = await listLibraryItems();
+  const { existingIds, existingOpfsPaths } =
+    buildProtectedLibraryIndex(existingItems);
+
+  const [opfsScan, idbScan, databases] = await Promise.all([
+    collectOpfsFileEntries(),
+    collectIdbVideoBlobEntries(),
+    listDiscoveredDatabases(),
+  ]);
+
+  const warnings = [...opfsScan.warnings, ...idbScan.warnings];
+  const recoveredItems: LibraryItem[] = [];
+  let recoveredBytes = 0;
+  let recoveredOpfsCount = 0;
+  let recoveredIdbCount = 0;
+  let incompleteCount = 0;
+  let incompleteBytes = 0;
+  let alreadyInLibraryCount = 0;
+
+  // 1. Recover orphaned OPFS videos (> 1 MB) without modifying or deleting any file.
+  for (const entry of opfsScan.entries) {
+    if (
+      isProtectedOpfsEntry(
+        entry.pathSegments,
+        entry.pathKey,
+        entry.name,
+        existingIds,
+        existingOpfsPaths,
+      )
+    ) {
+      alreadyInLibraryCount += 1;
+      continue;
+    }
+
+    const check = await isOpfsOrphanRecoverableVideo(entry);
+    if (!check.recoverable || !entry.file) {
+      incompleteCount += 1;
+      incompleteBytes += entry.size;
+      continue;
+    }
+
+    const { isManagedBin, candidateId } = analyzeOpfsEntryPath(
+      entry.pathSegments,
+      entry.name,
+    );
+    const now = Date.now();
+    const itemId =
+      candidateId && !existingIds.has(candidateId)
+        ? candidateId
+        : generateItemId();
+    const shortTag = itemId.slice(0, 8);
+    const sizeLabel = formatLibrarySize(entry.size);
+    const recoveredFileName = isManagedBin
+      ? `Recovered_Video_${shortTag}.${check.ext}`
+      : entry.name;
+    const recoveredTitle = isManagedBin
+      ? `Recovered Video (${sizeLabel})`
+      : `Recovered: ${stripExtension(entry.name)} (${sizeLabel})`;
+
+    const recovered: LibraryItem = {
+      id: itemId,
+      title: recoveredTitle,
+      fileName: recoveredFileName,
+      mimeType: check.mime,
+      size: entry.size,
+      duration: 0,
+      cueCount: 0,
+      translatedCount: 0,
+      cues: [],
+      thumbnailDataUrl: '',
+      lastPosition: 0,
+      createdAt: entry.lastModified || now,
+      updatedAt: now,
+      storageBackend: 'opfs',
+      opfsPath: entry.pathSegments,
+    };
+
+    try {
+      await putItem(recovered);
+      existingIds.add(itemId);
+      existingOpfsPaths.add(entry.pathKey);
+      recoveredItems.push(recovered);
+      recoveredOpfsCount += 1;
+      recoveredBytes += entry.size;
+    } catch (error) {
+      warnings.push(
+        error instanceof Error
+          ? `ไม่สามารถสร้างรายการกู้คืน OPFS (${entry.pathKey}): ${error.message}`
+          : `ไม่สามารถสร้างรายการกู้คืน OPFS (${entry.pathKey})`,
+      );
+    }
+  }
+
+  // 2. Recover orphaned IndexedDB videoBlobs (> 1 MB) missing from items store.
+  for (const entry of idbScan.entries) {
+    if (entry.id && existingIds.has(entry.id)) {
+      alreadyInLibraryCount += 1;
+      continue;
+    }
+
+    if (
+      entry.unreadable ||
+      !entry.id ||
+      !entry.hasBlob ||
+      entry.size <= MIN_RECOVERABLE_VIDEO_BYTES
+    ) {
+      incompleteCount += 1;
+      incompleteBytes += entry.size;
+      continue;
+    }
+
+    const now = Date.now();
+    const sizeLabel = formatLibrarySize(entry.size);
+    const hasOrigName = Boolean(
+      entry.fileName && !entry.fileName.toLowerCase().endsWith('.bin'),
+    );
+    const rawName = entry.fileName || `Recovered_Video_${entry.id.slice(0, 8)}.mp4`;
+    const recoveredTitle = hasOrigName
+      ? `Recovered: ${stripExtension(entry.fileName)} (${sizeLabel})`
+      : `Recovered Video (${sizeLabel})`;
+
+    const recovered: LibraryItem = {
+      id: entry.id,
+      title: recoveredTitle,
+      fileName: rawName,
+      mimeType: entry.mimeType || 'video/mp4',
+      size: entry.size,
+      duration: 0,
+      cueCount: 0,
+      translatedCount: 0,
+      cues: [],
+      thumbnailDataUrl: '',
+      lastPosition: 0,
+      createdAt: entry.updatedAt || now,
+      updatedAt: now,
+      storageBackend: 'idb',
+    };
+
+    try {
+      await putItem(recovered);
+      existingIds.add(entry.id);
+      recoveredItems.push(recovered);
+      recoveredIdbCount += 1;
+      recoveredBytes += entry.size;
+    } catch (error) {
+      warnings.push(
+        error instanceof Error
+          ? `ไม่สามารถสร้างรายการกู้คืน IDB (${entry.id}): ${error.message}`
+          : `ไม่สามารถสร้างรายการกู้คืน IDB (${entry.id})`,
+      );
+    }
+  }
+
   const device = await estimateDeviceStorage();
 
   return {
-    opfsSupported,
-    opfsFilesFound,
-    idbOrphansFound,
+    opfsSupported: opfsScan.opfsSupported,
+    opfsFilesFound: opfsScan.entries.length,
+    idbBlobsFound: idbScan.entries.length,
     recoveredCount: recoveredItems.length,
-    alreadyInLibraryCount,
+    recoveredBytes,
+    recoveredOpfsCount,
+    recoveredIdbCount,
     recoveredItems,
+    incompleteCount,
+    incompleteBytes,
+    alreadyInLibraryCount,
     databases,
     usageBytes: device.usageBytes,
     quotaBytes: device.quotaBytes,
     warnings,
+  };
+}
+
+/**
+ * Deletes ONLY orphaned OPFS files and IndexedDB videoBlobs not referenced by any
+ * active library item (including incomplete/broken files).
+ * NEVER touches active library items. Must ONLY be invoked after explicit user confirmation.
+ */
+export async function purgeOrphanStorage(): Promise<PurgeOrphanStorageResult> {
+  const before = await estimateDeviceStorage();
+
+  // Fail closed: if loading library items fails, abort immediately without deleting anything.
+  const existingItems = await listLibraryItems();
+  const { existingIds, existingOpfsPaths } =
+    buildProtectedLibraryIndex(existingItems);
+
+  const [opfsScan, idbScan] = await Promise.all([
+    collectOpfsFileEntries(),
+    collectIdbVideoBlobEntries(),
+  ]);
+
+  const warnings = [...opfsScan.warnings, ...idbScan.warnings];
+  let removedOpfsFiles = 0;
+  let removedOpfsBytes = 0;
+  let removedIdbBlobs = 0;
+  let removedIdbBytes = 0;
+
+  // 1. Delete ONLY unreferenced OPFS entries.
+  for (const entry of opfsScan.entries) {
+    if (
+      isProtectedOpfsEntry(
+        entry.pathSegments,
+        entry.pathKey,
+        entry.name,
+        existingIds,
+        existingOpfsPaths,
+      )
+    ) {
+      continue;
+    }
+
+    try {
+      await entry.parentDir.removeEntry(entry.name);
+      removedOpfsFiles += 1;
+      removedOpfsBytes += entry.size;
+    } catch (error) {
+      warnings.push(
+        error instanceof Error
+          ? `ลบไฟล์ตกค้าง OPFS ไม่สำเร็จ (${entry.pathKey}): ${error.message}`
+          : `ลบไฟล์ตกค้าง OPFS ไม่สำเร็จ (${entry.pathKey})`,
+      );
+    }
+  }
+
+  // 2. Delete ONLY unreferenced IndexedDB videoBlobs entries.
+  for (const entry of idbScan.entries) {
+    if (entry.id && existingIds.has(entry.id)) {
+      continue;
+    }
+
+    try {
+      await withLibraryDb(async db => {
+        if (!db.objectStoreNames.contains(VIDEO_BLOBS_STORE)) return;
+        const tx = db.transaction(VIDEO_BLOBS_STORE, 'readwrite');
+        tx.objectStore(VIDEO_BLOBS_STORE).delete(entry.rawKey);
+        await waitTransaction(tx);
+      });
+      removedIdbBlobs += 1;
+      removedIdbBytes += entry.size;
+    } catch (error) {
+      warnings.push(
+        error instanceof Error
+          ? `ลบ Blob ตกค้างใน IDB ไม่สำเร็จ (${String(entry.rawKey)}): ${error.message}`
+          : `ลบ Blob ตกค้างใน IDB ไม่สำเร็จ (${String(entry.rawKey)})`,
+      );
+    }
+  }
+
+  const after = await estimateDeviceStorage();
+
+  return {
+    opfsSupported: opfsScan.opfsSupported,
+    removedOpfsFiles,
+    removedOpfsBytes,
+    removedIdbBlobs,
+    removedIdbBytes,
+    totalRemovedCount: removedOpfsFiles + removedIdbBlobs,
+    totalFreedBytes: removedOpfsBytes + removedIdbBytes,
+    usageBytesBefore: before.usageBytes,
+    usageBytesAfter: after.usageBytes,
+    warnings,
+  };
+}
+
+/**
+ * Backward-compatible alias for scanAndRecoverOrphanVideos().
+ */
+export async function recoverOrphanedLibraryVideos(): Promise<OrphanRecoveryResult> {
+  const result = await scanAndRecoverOrphanVideos();
+  return {
+    opfsSupported: result.opfsSupported,
+    opfsFilesFound: result.opfsFilesFound,
+    idbOrphansFound: result.recoveredIdbCount,
+    recoveredCount: result.recoveredCount,
+    alreadyInLibraryCount: result.alreadyInLibraryCount,
+    recoveredItems: result.recoveredItems,
+    databases: result.databases,
+    usageBytes: result.usageBytes,
+    quotaBytes: result.quotaBytes,
+    warnings: result.warnings,
   };
 }
