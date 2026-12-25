@@ -725,18 +725,29 @@ function LibraryPage({
               const isDeleting = deletingId === item.id;
               const isEditing = editingId === item.id;
               const isConfirmingDelete = confirmDeleteId === item.id;
+              const savedPlaybackTime =
+                typeof item.lastPlaybackTime === 'number' &&
+                Number.isFinite(item.lastPlaybackTime)
+                  ? Math.max(0, item.lastPlaybackTime)
+                  : Math.max(0, item.lastPosition || 0);
+              const hasResumeTime =
+                savedPlaybackTime > 2 &&
+                (item.duration <= 0 || savedPlaybackTime < item.duration - 3);
               const progressRatio =
-                item.duration > 0 && item.lastPosition > 0
-                  ? Math.min(1, Math.max(0, item.lastPosition / item.duration))
+                item.duration > 0 && savedPlaybackTime > 0
+                  ? Math.min(1, Math.max(0, savedPlaybackTime / item.duration))
                   : 0;
               const progressPercent = Math.round(progressRatio * 100);
-              const progressLabel =
-                progressPercent >= 98
+              const progressLabel = hasResumeTime
+                ? `ดูค้างไว้ ${formatClock(savedPlaybackTime)}`
+                : progressPercent >= 98
                   ? 'ดูจบแล้ว'
-                  : item.lastPosition >= 1
-                    ? `ดูค้างไว้ ${formatClock(item.lastPosition)}`
+                  : item.lastWatchedAt
+                    ? 'เริ่มดูตั้งแต่ต้น'
                     : 'ยังไม่เริ่มดู';
-              const updatedLabel = formatUpdatedDate(item.updatedAt);
+              const lastWatchedTimestamp =
+                item.lastWatchedAt ?? item.updatedAt ?? item.createdAt;
+              const lastWatchedLabel = formatUpdatedDate(lastWatchedTimestamp);
 
               return (
                 <article
@@ -853,8 +864,20 @@ function LibraryPage({
                     </div>
 
                     <div className="library-progress-meta">
-                      <span>{progressLabel}</span>
-                      {updatedLabel && <small>{updatedLabel}</small>}
+                      {hasResumeTime ? (
+                        <span className="library-pill library-pill-accent">
+                          {progressLabel}
+                        </span>
+                      ) : (
+                        <span>{progressLabel}</span>
+                      )}
+                      {lastWatchedLabel && (
+                        <small>
+                          {item.lastWatchedAt
+                            ? `ดูล่าสุด ${lastWatchedLabel}`
+                            : lastWatchedLabel}
+                        </small>
+                      )}
                     </div>
 
                     <div className="library-card-actions">

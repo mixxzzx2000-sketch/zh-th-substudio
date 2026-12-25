@@ -14,11 +14,20 @@ export interface LibraryItem {
   cues: SubtitleCue[];
   thumbnailDataUrl: string;
   lastPosition: number;
+  /** Optional last playback position in seconds for per-video resume. */
+  lastPlaybackTime?: number;
+  /** Optional timestamp (ms) when the user last opened/watched this clip. */
+  lastWatchedAt?: number;
   createdAt: number;
   updatedAt: number;
   storageBackend: StorageBackend;
   /** Optional relative OPFS path segments from root when recovered outside default path. */
   opfsPath?: string[];
+}
+
+export interface LibraryWatchStatePatch {
+  lastPlaybackTime?: number;
+  lastWatchedAt?: number;
 }
 
 export interface SaveLibraryProgress {
@@ -1103,6 +1112,14 @@ export function formatLibrarySize(bytes: number): string {
   return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
 }
 
+export function sortLibraryItems(items: LibraryItem[]): LibraryItem[] {
+  return [...items].sort((a, b) => {
+    const timeB = b.lastWatchedAt ?? b.updatedAt ?? b.createdAt ?? 0;
+    const timeA = a.lastWatchedAt ?? a.updatedAt ?? a.createdAt ?? 0;
+    return timeB - timeA;
+  });
+}
+
 export async function listLibraryItems(): Promise<LibraryItem[]> {
   return withLibraryDb(async db => {
     const tx = db.transaction(ITEMS_STORE, 'readonly');
@@ -1110,7 +1127,7 @@ export async function listLibraryItems(): Promise<LibraryItem[]> {
       tx.objectStore(ITEMS_STORE).getAll(),
     );
 
-    return [...items].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    return sortLibraryItems(items);
   });
 }
 
@@ -1140,10 +1157,15 @@ export async function saveLibraryItem(
       input.thumbnailDataUrl && input.thumbnailDataUrl.startsWith('data:image/')
         ? input.thumbnailDataUrl
         : existing.thumbnailDataUrl;
+    const existingSavedPos =
+      typeof existing.lastPlaybackTime === 'number' &&
+      Number.isFinite(existing.lastPlaybackTime)
+        ? existing.lastPlaybackTime
+        : existing.lastPosition;
     const nextPosition =
       typeof input.lastPosition === 'number'
         ? clampPosition(input.lastPosition, nextDuration)
-        : existing.lastPosition;
+        : existingSavedPos;
 
     const updated: LibraryItem = {
       ...existing,
@@ -1154,6 +1176,7 @@ export async function saveLibraryItem(
       translatedCount: stats.translatedCount,
       thumbnailDataUrl: nextThumbnail,
       lastPosition: nextPosition,
+      lastPlaybackTime: nextPosition,
       updatedAt: now,
     };
 
@@ -1209,6 +1232,11 @@ export async function saveLibraryItem(
     }
   }
 
+  const initialPosition = clampPosition(
+    input.lastPosition ?? existing?.lastPlaybackTime ?? existing?.lastPosition ?? 0,
+    duration,
+  );
+
   const item: LibraryItem = {
     id,
     title: input.title?.trim() || existing?.title || stripExtension(file.name),
@@ -1221,10 +1249,11 @@ export async function saveLibraryItem(
     cues: sanitizedCues,
     thumbnailDataUrl:
       input.thumbnailDataUrl || existing?.thumbnailDataUrl || '',
-    lastPosition: clampPosition(
-      input.lastPosition ?? existing?.lastPosition ?? 0,
-      duration,
-    ),
+    lastPosition: initialPosition,
+    lastPlaybackTime: initialPosition,
+    ...(existing?.lastWatchedAt !== undefined
+      ? { lastWatchedAt: existing.lastWatchedAt }
+      : {}),
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
     storageBackend,
@@ -1291,11 +1320,25 @@ export async function loadLibraryVideoFile(id: string): Promise<File> {
   );
 }
 
-export async function updateLastPosition(
+/**
+ * Lightweight metadata-only update for per-video resume position and last-watched timestamp.
+ * Strictly touches only the IndexedDB items store (never reads or rewrites OPFS/video blobs).
+ */
+export async function updateLibraryWatchState(
   id: string,
-  lastPosition: number,
+  patch: LibraryWatchStatePatch,
 ): Promise<void> {
-  if (!id || !Number.isFinite(lastPosition)) return;
+  if (!id) return;
+
+  const hasPlaybackTime =
+    typeof patch.lastPlaybackTime === 'number' &&
+    Number.isFinite(patch.lastPlaybackTime);
+  const hasWatchedAt =
+    typeof patch.lastWatchedAt === 'number' &&
+    Number.isFinite(patch.lastWatchedAt) &&
+    patch.lastWatchedAt > 0;
+
+  if (!hasPlaybackTime && !hasWatchedAt) return;
 
   await withLibraryDb(
     db =>
@@ -1308,12 +1351,36 @@ export async function updateLastPosition(
           const existing = getReq.result as LibraryItem | undefined;
           if (!existing) return;
 
-          const clamped = clampPosition(lastPosition, existing.duration);
-          if (Math.abs(existing.lastPosition - clamped) < 0.2) return;
+          const currentTime =
+            typeof existing.lastPlaybackTime === 'number' &&
+            Number.isFinite(existing.lastPlaybackTime)
+              ? existing.lastPlaybackTime
+              : existing.lastPosition;
+
+          const nextTime = hasPlaybackTime
+            ? clampPosition(patch.lastPlaybackTime!, existing.duration)
+            : currentTime;
+
+          const nextWatchedAt = hasWatchedAt
+            ? patch.lastWatchedAt!
+            : existing.lastWatchedAt;
+
+          const playbackUnchanged =
+            !hasPlaybackTime ||
+            (existing.lastPlaybackTime !== undefined &&
+              Math.abs(currentTime - nextTime) < 0.1);
+          const watchedAtUnchanged =
+            !hasWatchedAt || existing.lastWatchedAt === nextWatchedAt;
+
+          if (playbackUnchanged && watchedAtUnchanged) return;
 
           store.put({
             ...existing,
-            lastPosition: clamped,
+            lastPosition: nextTime,
+            lastPlaybackTime: nextTime,
+            ...(nextWatchedAt !== undefined
+              ? { lastWatchedAt: nextWatchedAt }
+              : {}),
           });
         };
 
@@ -1342,6 +1409,14 @@ export async function updateLastPosition(
           );
       }),
   );
+}
+
+export async function updateLastPosition(
+  id: string,
+  lastPosition: number,
+): Promise<void> {
+  if (!id || !Number.isFinite(lastPosition)) return;
+  await updateLibraryWatchState(id, { lastPlaybackTime: lastPosition });
 }
 
 export async function deleteLibraryItem(id: string): Promise<void> {

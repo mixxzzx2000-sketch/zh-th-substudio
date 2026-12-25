@@ -119,7 +119,8 @@ import {
   requestPersistentStorage,
   saveLibraryItem,
   scanAndRecoverOrphanVideos,
-  updateLastPosition,
+  sortLibraryItems,
+  updateLibraryWatchState,
   type LibraryItem,
   type LibraryStorageInspection,
   type PurgeOrphanStorageResult,
@@ -691,7 +692,7 @@ export default function App() {
   const transcriptRangeRef = useRef<TrimRange | null>(transcriptRange);
   const batchStatesRef = useRef<Record<number, BatchState>>(batchStates);
   const activeLibraryIdRef = useRef<string | null>(null);
-  const pendingRestorePositionRef = useRef<number | null>(null);
+  const pendingResumeTimeRef = useRef<number | null>(null);
   const lastSavedPositionRef = useRef<{
     id: string | null;
     time: number;
@@ -1136,40 +1137,62 @@ export default function App() {
       }
     }, [refreshLibrary]);
 
-  const persistPlaybackPosition = useCallback((force: boolean) => {
-    const id = activeLibraryIdRef.current;
-    const video = videoRef.current;
-    if (!id || !video || !Number.isFinite(video.currentTime)) return;
+  const persistPlaybackPosition = useCallback(
+    (force: boolean, options?: { resetToStart?: boolean }) => {
+      const id = activeLibraryIdRef.current;
+      const video = videoRef.current;
+      if (!id || !video || !Number.isFinite(video.currentTime)) return;
 
-    const pos = Math.max(0, video.currentTime);
-    const now = Date.now();
-    const last = lastSavedPositionRef.current;
+      // Never overwrite a saved resume point with 0 before Safari finishes seeking to it.
+      if (pendingResumeTimeRef.current !== null && !options?.resetToStart) {
+        return;
+      }
 
-    if (!force) {
-      if (last.id === id && now - last.savedAt < 4500) return;
-      if (last.id === id && Math.abs(pos - last.time) < 0.5) return;
-    } else {
-      if (
+      const rawPos = Math.max(0, video.currentTime);
+      const dur =
+        Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : durationRef.current;
+      const isFinished =
+        options?.resetToStart === true || (dur > 3 && rawPos >= dur - 3);
+      const posToSave = isFinished ? 0 : rawPos;
+      const now = Date.now();
+      const last = lastSavedPositionRef.current;
+
+      if (!force) {
+        if (last.id === id && now - last.savedAt < 5000) return;
+        if (last.id === id && !isFinished && Math.abs(posToSave - last.time) < 0.5) {
+          return;
+        }
+      } else if (
+        !options?.resetToStart &&
         last.id === id &&
-        Math.abs(pos - last.time) < 0.2 &&
-        now - last.savedAt < 1000
+        Math.abs(posToSave - last.time) < 0.2 &&
+        now - last.savedAt < 800
       ) {
         return;
       }
-    }
 
-    lastSavedPositionRef.current = { id, time: pos, savedAt: now };
+      lastSavedPositionRef.current = { id, time: posToSave, savedAt: now };
 
-    void updateLastPosition(id, pos)
-      .then(() => {
-        setLibraryItems(previous =>
-          previous.map(item =>
-            item.id === id ? { ...item, lastPosition: pos } : item,
-          ),
-        );
-      })
-      .catch(() => undefined);
-  }, []);
+      void updateLibraryWatchState(id, { lastPlaybackTime: posToSave })
+        .then(() => {
+          setLibraryItems(previous =>
+            previous.map(item =>
+              item.id === id
+                ? {
+                    ...item,
+                    lastPosition: posToSave,
+                    lastPlaybackTime: posToSave,
+                  }
+                : item,
+            ),
+          );
+        })
+        .catch(() => undefined);
+    },
+    [],
+  );
 
   useEffect(() => {
     void requestPersistentStorage();
@@ -1260,6 +1283,7 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      persistPlaybackPosition(true);
       releaseVideoElement(videoRef.current);
       if (videoUrlRef.current) {
         URL.revokeObjectURL(videoUrlRef.current);
@@ -1269,7 +1293,7 @@ export default function App() {
       abortRef.current = null;
       terminateFFmpeg();
     };
-  }, []);
+  }, [persistPlaybackPosition]);
 
   useEffect(() => {
     if (!isProcessing || !('wakeLock' in navigator)) return;
@@ -1646,10 +1670,13 @@ export default function App() {
     persistPlaybackPosition(true);
     videoRef.current?.pause();
     previewEndRef.current = null;
-    pendingRestorePositionRef.current = null;
+    pendingResumeTimeRef.current = null;
     lastSavedPositionRef.current = { id: null, time: -1, savedAt: 0 };
 
     if (playheadRef.current) playheadRef.current.style.transform = 'translateX(0%)';
+    currentTimeRef.current = 0;
+    lastDisplaySecRef.current = 0;
+    syncTimeDom(0, 0);
     setTab('cues');
     setActiveLibraryId(null);
     setPendingDraft(null);
@@ -1778,20 +1805,44 @@ export default function App() {
       persistPlaybackPosition(true);
       const loadedFile = await loadLibraryVideoFile(item.id);
 
+      const watchedAt = Date.now();
+      const savedTime =
+        typeof item.lastPlaybackTime === 'number' &&
+        Number.isFinite(item.lastPlaybackTime)
+          ? Math.max(0, item.lastPlaybackTime)
+          : Math.max(0, item.lastPosition || 0);
+      const hasResumableTime =
+        savedTime > 2 && (item.duration <= 0 || savedTime < item.duration - 3);
+      const resumeTarget = hasResumableTime ? savedTime : null;
+      const initialDisplayTime = resumeTarget ?? 0;
+
       videoRef.current?.pause();
       previewEndRef.current = null;
-      pendingRestorePositionRef.current =
-        item.lastPosition > 0 ? item.lastPosition : null;
+      pendingResumeTimeRef.current = resumeTarget;
       lastSavedPositionRef.current = {
         id: item.id,
-        time: item.lastPosition,
-        savedAt: Date.now(),
+        time: initialDisplayTime,
+        savedAt: watchedAt,
       };
+
+      // Immediately persist lastWatchedAt (metadata-only) and bump this clip to the top of the library.
+      void updateLibraryWatchState(item.id, { lastWatchedAt: watchedAt }).catch(
+        () => undefined,
+      );
+      setLibraryItems(previous =>
+        sortLibraryItems(
+          previous.map(entry =>
+            entry.id === item.id
+              ? { ...entry, lastWatchedAt: watchedAt }
+              : entry,
+          ),
+        ),
+      );
 
       if (playheadRef.current) {
         const ratio =
           item.duration > 0
-            ? Math.min(1, Math.max(0, item.lastPosition / item.duration))
+            ? Math.min(1, Math.max(0, initialDisplayTime / item.duration))
             : 0;
         playheadRef.current.style.transform = `translateX(${ratio * 100}%)`;
       }
@@ -1804,9 +1855,10 @@ export default function App() {
       setTunerOpen(false);
       replaceVideoSource(loadedFile);
       setDuration(item.duration);
-      currentTimeRef.current = item.lastPosition;
-      lastDisplaySecRef.current = Math.floor(item.lastPosition);
-      setCurrentTime(item.lastPosition);
+      currentTimeRef.current = initialDisplayTime;
+      lastDisplaySecRef.current = Math.floor(initialDisplayTime);
+      syncTimeDom(initialDisplayTime, item.duration);
+      setCurrentTime(initialDisplayTime);
       setPlaying(false);
       setRange({ start: 0, end: item.duration });
       setTrimmedVideo(null);
@@ -1866,6 +1918,7 @@ export default function App() {
       await deleteLibraryItem(id);
       if (activeLibraryIdRef.current === id) {
         setActiveLibraryId(null);
+        pendingResumeTimeRef.current = null;
         lastSavedPositionRef.current = { id: null, time: -1, savedAt: 0 };
       }
       await refreshLibrary(false, true);
@@ -1875,6 +1928,75 @@ export default function App() {
       throw error;
     } finally {
       setDeletingLibraryId(null);
+    }
+  }
+
+  function applyPendingResume(
+    video: HTMLVideoElement,
+    source: 'loadedmetadata' | 'canplay' | 'play',
+  ) {
+    const dur =
+      Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    const pending = pendingResumeTimeRef.current;
+
+    if (pending === null) {
+      if (source === 'loadedmetadata') {
+        currentTimeRef.current = 0;
+        lastDisplaySecRef.current = 0;
+        syncTimeDom(0, dur);
+        setCurrentTime(0);
+      }
+      return;
+    }
+
+    if (
+      !Number.isFinite(pending) ||
+      pending <= 2 ||
+      (dur > 3 && pending >= dur - 3)
+    ) {
+      pendingResumeTimeRef.current = null;
+      if (source === 'loadedmetadata') {
+        currentTimeRef.current = 0;
+        lastDisplaySecRef.current = 0;
+        syncTimeDom(0, dur);
+        setCurrentTime(0);
+      }
+      return;
+    }
+
+    if (video.readyState < 1 || dur <= 0) {
+      return;
+    }
+
+    const targetTime = Math.max(0, Math.min(pending, Math.max(0, dur - 0.1)));
+    try {
+      video.currentTime = targetTime;
+    } catch {
+      // Safari iPadOS may reject early seeks before media ranges are ready; canplay will retry.
+    }
+
+    currentTimeRef.current = targetTime;
+    lastDisplaySecRef.current = Math.floor(targetTime);
+    lastUiSyncAtRef.current = performance.now();
+    const idx = findActiveCueIndex(activeCuesRef.current, targetTime);
+    activeCueIdRef.current = idx >= 0 ? activeCuesRef.current[idx].id : undefined;
+    syncTimeDom(targetTime, dur);
+    setCurrentTime(targetTime);
+
+    if (activeLibraryIdRef.current) {
+      lastSavedPositionRef.current = {
+        id: activeLibraryIdRef.current,
+        time: targetTime,
+        savedAt: Date.now(),
+      };
+    }
+
+    // Clear only once Safari accepted the seek (or on canplay/play fallback retry).
+    if (
+      source !== 'loadedmetadata' ||
+      Math.abs(video.currentTime - targetTime) <= 1.5
+    ) {
+      pendingResumeTimeRef.current = null;
     }
   }
 
@@ -1894,28 +2016,14 @@ export default function App() {
         : { start: 0, end: video.duration },
     );
 
-    const pending = pendingRestorePositionRef.current;
-    pendingRestorePositionRef.current = null;
+    applyPendingResume(video, 'loadedmetadata');
+  }
 
-    if (pending !== null && Number.isFinite(pending) && pending > 0 && pending < video.duration) {
-      const restored = Math.max(0, Math.min(pending, Math.max(0, video.duration - 0.05)));
-      video.currentTime = restored;
-      currentTimeRef.current = restored;
-      lastDisplaySecRef.current = Math.floor(restored);
-      syncTimeDom(restored, video.duration);
-      setCurrentTime(restored);
-      if (activeLibraryIdRef.current) {
-        lastSavedPositionRef.current = {
-          id: activeLibraryIdRef.current,
-          time: restored,
-          savedAt: Date.now(),
-        };
-      }
-    } else {
-      currentTimeRef.current = 0;
-      lastDisplaySecRef.current = 0;
-      syncTimeDom(0, video.duration);
-      setCurrentTime(0);
+  function handleCanPlay() {
+    const video = videoRef.current;
+    if (!video || pendingResumeTimeRef.current === null) return;
+    if (video.readyState >= 1) {
+      applyPendingResume(video, 'canplay');
     }
   }
 
@@ -3288,14 +3396,30 @@ export default function App() {
                   <video key={videoURL} ref={videoRef} src={videoURL} playsInline muted={muted} preload="metadata"
                     onClick={handleVideoTap}
                     onVolumeChange={event => setMuted(event.currentTarget.muted || event.currentTarget.volume === 0)}
-                    onLoadedMetadata={handleMetadata} onTimeUpdate={() => syncPlayback(false)}
+                    onLoadedMetadata={handleMetadata}
+                    onCanPlay={handleCanPlay}
+                    onTimeUpdate={() => syncPlayback(false)}
                     onSeeked={() => {
-                      syncPlayback(true);
-                      if (videoRef.current?.paused) {
-                        persistPlaybackPosition(true);
+                      if (
+                        pendingResumeTimeRef.current !== null &&
+                        videoRef.current &&
+                        Math.abs(videoRef.current.currentTime - pendingResumeTimeRef.current) <= 1.5
+                      ) {
+                        pendingResumeTimeRef.current = null;
                       }
+                      syncPlayback(true);
+                      persistPlaybackPosition(true);
                     }}
-                    onPlay={() => setPlaying(true)}
+                    onPlay={() => {
+                      if (
+                        pendingResumeTimeRef.current !== null &&
+                        videoRef.current &&
+                        videoRef.current.readyState >= 1
+                      ) {
+                        applyPendingResume(videoRef.current, 'play');
+                      }
+                      setPlaying(true);
+                    }}
                     onPause={() => {
                       setPlaying(false);
                       previewEndRef.current = null;
@@ -3305,7 +3429,8 @@ export default function App() {
                     onEnded={() => {
                       setPlaying(false);
                       previewEndRef.current = null;
-                      persistPlaybackPosition(true);
+                      pendingResumeTimeRef.current = null;
+                      persistPlaybackPosition(true, { resetToStart: true });
                     }}
                     onError={() => {
                       setPlaying(false);
