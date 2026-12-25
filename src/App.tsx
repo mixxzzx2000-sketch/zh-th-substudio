@@ -126,6 +126,7 @@ import {
   type ScanRecoverOrphansResult,
   type StorageSummary,
 } from './utils/libraryStorage';
+import { acquireWakeLock } from './utils/wakeLock';
 import {
   extractAudioChunks,
   terminateFFmpeg,
@@ -1182,6 +1183,63 @@ export default function App() {
   }, [libraryOpen, refreshLibrary]);
 
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const vv = window.visualViewport;
+    if (!vv) return;
+
+    const rootStyle = document.documentElement.style;
+    let rafId = 0;
+    let lastVvh = '';
+    let lastKb = '';
+
+    const applyViewportMetrics = () => {
+      rafId = 0;
+      const isPinchZoomed = typeof vv.scale === 'number' && vv.scale > 1.05;
+      const nextVvh = isPinchZoomed
+        ? '100dvh'
+        : `${Math.max(240, Math.round(vv.height))}px`;
+      const occludedBottom = Math.max(
+        0,
+        Math.round(window.innerHeight - vv.height - vv.offsetTop),
+      );
+      const kbInset = !isPinchZoomed && occludedBottom >= 80 ? occludedBottom : 0;
+      const nextKb = `${kbInset}px`;
+
+      if (nextVvh !== lastVvh) {
+        lastVvh = nextVvh;
+        rootStyle.setProperty('--vvh', nextVvh);
+      }
+      if (nextKb !== lastKb) {
+        lastKb = nextKb;
+        rootStyle.setProperty('--kb-inset', nextKb);
+      }
+    };
+
+    const scheduleSync = () => {
+      if (rafId !== 0) return;
+      rafId = window.requestAnimationFrame(applyViewportMetrics);
+    };
+
+    applyViewportMetrics();
+    vv.addEventListener('resize', scheduleSync);
+    vv.addEventListener('scroll', scheduleSync);
+    window.addEventListener('resize', scheduleSync);
+    window.addEventListener('orientationchange', scheduleSync);
+
+    return () => {
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+      }
+      vv.removeEventListener('resize', scheduleSync);
+      vv.removeEventListener('scroll', scheduleSync);
+      window.removeEventListener('resize', scheduleSync);
+      window.removeEventListener('orientationchange', scheduleSync);
+      rootStyle.removeProperty('--vvh');
+      rootStyle.removeProperty('--kb-inset');
+    };
+  }, []);
+
+  useEffect(() => {
     function flushPosition() {
       if (document.visibilityState === 'hidden') {
         persistPlaybackPosition(true);
@@ -1631,6 +1689,7 @@ export default function App() {
 
     setSavingLibrary(true);
     setSaveLibraryPercent(null);
+    const releaseWakeLock = acquireWakeLock('save-library');
     try {
       const video = videoRef.current;
       const currentPos =
@@ -1693,6 +1752,7 @@ export default function App() {
     } catch (error) {
       notify('error', formatLibrarySaveError(error, file.size));
     } finally {
+      releaseWakeLock();
       setSavingLibrary(false);
       setSaveLibraryPercent(null);
     }
@@ -2175,6 +2235,8 @@ export default function App() {
     setNotice(null);
     setProcessing({ stage, percent: 0, message });
 
+    const releaseWakeLock = acquireWakeLock(`job:${stage}`);
+
     const report: ProgressCallback = progress => {
       if (controller.signal.aborted || abortRef.current !== controller) return;
 
@@ -2198,6 +2260,7 @@ export default function App() {
         notify('error', errorMessage(error));
       }
     } finally {
+      releaseWakeLock();
       if (abortRef.current === controller) {
         abortRef.current = null;
         stageRef.current = 'idle';
