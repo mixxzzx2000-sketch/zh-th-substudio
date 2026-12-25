@@ -693,6 +693,10 @@ export default function App() {
   const batchStatesRef = useRef<Record<number, BatchState>>(batchStates);
   const activeLibraryIdRef = useRef<string | null>(null);
   const pendingResumeTimeRef = useRef<number | null>(null);
+  const lastToggleAtRef = useRef<number>(0);
+  const persistPlaybackPositionRef = useRef<
+    (force: boolean, options?: { resetToStart?: boolean }) => void
+  >(() => undefined);
   const lastSavedPositionRef = useRef<{
     id: string | null;
     time: number;
@@ -1194,6 +1198,8 @@ export default function App() {
     [],
   );
 
+  persistPlaybackPositionRef.current = persistPlaybackPosition;
+
   useEffect(() => {
     void requestPersistentStorage();
     void refreshLibrary(true);
@@ -1265,11 +1271,11 @@ export default function App() {
   useEffect(() => {
     function flushPosition() {
       if (document.visibilityState === 'hidden') {
-        persistPlaybackPosition(true);
+        persistPlaybackPositionRef.current(true);
       }
     }
     function handlePageHide() {
-      persistPlaybackPosition(true);
+      persistPlaybackPositionRef.current(true);
     }
 
     document.addEventListener('visibilitychange', flushPosition);
@@ -1279,11 +1285,11 @@ export default function App() {
       document.removeEventListener('visibilitychange', flushPosition);
       window.removeEventListener('pagehide', handlePageHide);
     };
-  }, [persistPlaybackPosition]);
+  }, []);
 
   useEffect(() => {
     return () => {
-      persistPlaybackPosition(true);
+      persistPlaybackPositionRef.current(true);
       releaseVideoElement(videoRef.current);
       if (videoUrlRef.current) {
         URL.revokeObjectURL(videoUrlRef.current);
@@ -1293,7 +1299,7 @@ export default function App() {
       abortRef.current = null;
       terminateFFmpeg();
     };
-  }, [persistPlaybackPosition]);
+  }, []);
 
   useEffect(() => {
     if (!isProcessing || !('wakeLock' in navigator)) return;
@@ -1933,8 +1939,14 @@ export default function App() {
 
   function applyPendingResume(
     video: HTMLVideoElement,
-    source: 'loadedmetadata' | 'canplay' | 'play',
+    source: 'loadedmetadata' | 'canplay',
   ) {
+    // Never touch currentTime if the video is already playing.
+    if (!video.paused) {
+      pendingResumeTimeRef.current = null;
+      return;
+    }
+
     const dur =
       Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
     const pending = pendingResumeTimeRef.current;
@@ -1968,11 +1980,14 @@ export default function App() {
       return;
     }
 
+    // One-shot consume BEFORE setting currentTime so Safari never seeks twice.
+    pendingResumeTimeRef.current = null;
+
     const targetTime = Math.max(0, Math.min(pending, Math.max(0, dur - 0.1)));
     try {
       video.currentTime = targetTime;
     } catch {
-      // Safari iPadOS may reject early seeks before media ranges are ready; canplay will retry.
+      // Ignore if Safari rejects seek on unseekable media.
     }
 
     currentTimeRef.current = targetTime;
@@ -1989,14 +2004,6 @@ export default function App() {
         time: targetTime,
         savedAt: Date.now(),
       };
-    }
-
-    // Clear only once Safari accepted the seek (or on canplay/play fallback retry).
-    if (
-      source !== 'loadedmetadata' ||
-      Math.abs(video.currentTime - targetTime) <= 1.5
-    ) {
-      pendingResumeTimeRef.current = null;
     }
   }
 
@@ -2021,7 +2028,7 @@ export default function App() {
 
   function handleCanPlay() {
     const video = videoRef.current;
-    if (!video || pendingResumeTimeRef.current === null) return;
+    if (!video || pendingResumeTimeRef.current === null || !video.paused) return;
     if (video.readyState >= 1) {
       applyPendingResume(video, 'canplay');
     }
@@ -2036,6 +2043,7 @@ export default function App() {
     const nextTime = Math.max(0, Math.min(dur, seconds));
 
     previewEndRef.current = null;
+    pendingResumeTimeRef.current = null;
     video.currentTime = nextTime;
     currentTimeRef.current = nextTime;
     lastDisplaySecRef.current = Math.floor(nextTime);
@@ -2046,18 +2054,33 @@ export default function App() {
     setCurrentTime(nextTime);
   }, [syncTimeDom]);
 
-  async function togglePlayback() {
+  function togglePlayback() {
     const video = videoRef.current;
     if (!video || !ready) return;
 
+    const now = performance.now();
+    if (now - lastToggleAtRef.current < 180) return;
+    lastToggleAtRef.current = now;
+
+    if (tapTimerRef.current !== null) {
+      window.clearTimeout(tapTimerRef.current);
+      tapTimerRef.current = null;
+    }
+
+    // Always clear any subtitle-line preview end and pending resume when user manually toggles playback.
+    previewEndRef.current = null;
+    pendingResumeTimeRef.current = null;
+
     if (video.paused || video.ended) {
-      previewEndRef.current = null;
-      try {
-        await video.play();
-      } catch (error) {
-        if (!(error instanceof DOMException && error.name === 'AbortError')) {
-          notify('error', 'ไม่สามารถเล่นวิดีโอได้ใน Safari');
-        }
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        void playPromise.catch((error: unknown) => {
+          const errName =
+            error instanceof Error && error.name ? error.name : 'PlayError';
+          const errMsg =
+            error instanceof Error && error.message ? `: ${error.message}` : '';
+          notify('error', `Safari ปฏิเสธการเล่นวิดีโอ (${errName}${errMsg})`);
+        });
       }
     } else {
       video.pause();
@@ -2136,6 +2159,7 @@ export default function App() {
   }
 
   function handleVideoTap(event: MouseEvent<HTMLVideoElement>) {
+    event.stopPropagation();
     if (!ready) return;
 
     if (speedMenuOpen || tunerOpen) {
@@ -2189,20 +2213,24 @@ export default function App() {
         if (!fsControlsVisible) {
           revealFsControls();
         } else {
-          void togglePlayback();
+          togglePlayback();
           revealFsControls();
         }
       } else {
-        void togglePlayback();
+        togglePlayback();
       }
     };
 
-    if (zone === 'center') {
+    const isPausedNow = Boolean(videoRef.current?.paused || videoRef.current?.ended);
+
+    // Call togglePlayback synchronously inside the click gesture when center-tapped or paused
+    // so Safari iPadOS never loses user activation on video.play().
+    if (zone === 'center' || isPausedNow) {
       if (tapTimerRef.current !== null) {
         window.clearTimeout(tapTimerRef.current);
         tapTimerRef.current = null;
       }
-      lastTapRef.current = null;
+      lastTapRef.current = zone === 'center' ? null : { time: now, zone };
       runSingleTap();
       return;
     }
@@ -2267,29 +2295,37 @@ export default function App() {
     setTrimmedVideo(null);
   }
 
-  const playSelection = useCallback(async (start: number, end: number) => {
+  const playSelection = useCallback((start: number, end: number) => {
     const video = videoRef.current;
 
     if (!video || end <= start) return;
 
-    try {
-      video.currentTime = start;
-      previewEndRef.current = end;
-      currentTimeRef.current = start;
-      lastDisplaySecRef.current = Math.floor(start);
-      lastUiSyncAtRef.current = performance.now();
-      const idx = findActiveCueIndex(activeCuesRef.current, start);
-      activeCueIdRef.current = idx >= 0 ? activeCuesRef.current[idx].id : undefined;
-      syncTimeDom(start, durationRef.current);
-      setCurrentTime(start);
+    if (tapTimerRef.current !== null) {
+      window.clearTimeout(tapTimerRef.current);
+      tapTimerRef.current = null;
+    }
 
-      await video.play();
-    } catch (error) {
-      previewEndRef.current = null;
+    pendingResumeTimeRef.current = null;
+    video.currentTime = start;
+    previewEndRef.current = end;
+    currentTimeRef.current = start;
+    lastDisplaySecRef.current = Math.floor(start);
+    lastUiSyncAtRef.current = performance.now();
+    const idx = findActiveCueIndex(activeCuesRef.current, start);
+    activeCueIdRef.current = idx >= 0 ? activeCuesRef.current[idx].id : undefined;
+    syncTimeDom(start, durationRef.current);
+    setCurrentTime(start);
 
-      if (!(error instanceof DOMException && error.name === 'AbortError')) {
-        notify('error', 'ไม่สามารถเล่นวิดีโอได้ใน Safari');
-      }
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      void playPromise.catch((error: unknown) => {
+        previewEndRef.current = null;
+        const errName =
+          error instanceof Error && error.name ? error.name : 'PlayError';
+        const errMsg =
+          error instanceof Error && error.message ? `: ${error.message}` : '';
+        notify('error', `Safari ปฏิเสธการเล่นวิดีโอ (${errName}${errMsg})`);
+      });
     }
   }, [syncTimeDom]);
 
@@ -3400,24 +3436,11 @@ export default function App() {
                     onCanPlay={handleCanPlay}
                     onTimeUpdate={() => syncPlayback(false)}
                     onSeeked={() => {
-                      if (
-                        pendingResumeTimeRef.current !== null &&
-                        videoRef.current &&
-                        Math.abs(videoRef.current.currentTime - pendingResumeTimeRef.current) <= 1.5
-                      ) {
-                        pendingResumeTimeRef.current = null;
-                      }
                       syncPlayback(true);
                       persistPlaybackPosition(true);
                     }}
                     onPlay={() => {
-                      if (
-                        pendingResumeTimeRef.current !== null &&
-                        videoRef.current &&
-                        videoRef.current.readyState >= 1
-                      ) {
-                        applyPendingResume(videoRef.current, 'play');
-                      }
+                      pendingResumeTimeRef.current = null;
                       setPlaying(true);
                     }}
                     onPause={() => {
@@ -3443,8 +3466,10 @@ export default function App() {
                       className="cinema-play-overlay"
                       aria-label="เล่นวิดีโอ"
                       disabled={!ready}
-                      onClick={() => {
-                        void togglePlayback();
+                      onPointerDown={event => event.stopPropagation()}
+                      onClick={event => {
+                        event.stopPropagation();
+                        togglePlayback();
                         if (isFullscreen) revealFsControls();
                       }}
                     >
@@ -3644,7 +3669,9 @@ export default function App() {
                 className="player-controls"
                 role="group"
                 aria-label="ควบคุมการเล่นวิดีโอ"
-                onPointerDown={() => {
+                onClick={event => event.stopPropagation()}
+                onPointerDown={event => {
+                  event.stopPropagation();
                   if (isFullscreen) revealFsControls();
                 }}
               >
@@ -3653,8 +3680,9 @@ export default function App() {
                   className="player-btn player-btn-play"
                   aria-label={playing ? 'หยุดชั่วคราว' : 'เล่นวิดีโอ'}
                   disabled={!ready}
-                  onClick={() => {
-                    void togglePlayback();
+                  onClick={event => {
+                    event.stopPropagation();
+                    togglePlayback();
                     if (isFullscreen) revealFsControls();
                   }}
                 >
