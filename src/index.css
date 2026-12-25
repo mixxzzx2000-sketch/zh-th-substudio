@@ -423,9 +423,8 @@ html[data-playing="true"] .ambience i {
    3-TIER OPTICAL GLASS MATERIALS & INTERACTIVE CONTROLS
    ========================================================================== */
 
-/* Tier 1: Refractive Thick Glass (floating navigation, sheets, popovers, HUD) */
-.primary-glass,
-.segments {
+/* Tier 1: Refractive Thick Glass (floating non-scrolling chrome: Topbar, Toast, Popovers, Modal/Sheet) */
+.primary-glass {
   background-image:
     var(--glass-grain),
     linear-gradient(135deg, rgba(226, 240, 255, 0.115), rgba(118, 152, 206, 0.03) 54%, rgba(168, 202, 255, 0.06));
@@ -436,45 +435,39 @@ html[data-playing="true"] .ambience i {
   box-shadow: var(--glass-rim);
 }
 
-/* Tier 2: Architectural Glass Panels (studio cards, dock, inspector, library header) */
+/* Tier 2/3: Satin Optical Glass for large workspace panels (ZERO backdrop-filter for 60fps Safari iPadOS) */
 .glass-panel {
   position: relative;
   min-width: 0;
   border-radius: var(--radius-outer);
   background-image:
     var(--glass-grain),
-    linear-gradient(142deg, rgba(218, 236, 255, 0.095), rgba(92, 126, 178, 0.035) 52%, rgba(162, 196, 255, 0.04));
-  background-color: var(--obsidian-2);
-  /* autoprefixer: ignore next */
-  -webkit-backdrop-filter: blur(22px) saturate(175%);
-  backdrop-filter: blur(22px) saturate(175%);
-  box-shadow: var(--panel-rim);
+    linear-gradient(152deg, rgba(224, 240, 255, 0.115), rgba(92, 130, 192, 0.05) 48%, rgba(162, 196, 255, 0.035) 100%);
+  background-color: rgba(11, 19, 36, 0.9);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: var(--satin-rim);
+}
+
+.segments {
+  background-image: linear-gradient(175deg, rgba(18, 30, 52, 0.86), rgba(8, 15, 30, 0.88));
+  background-color: rgba(8, 14, 28, 0.88);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.48),
+    inset 0 0 0 1px rgba(214, 232, 255, 0.1),
+    0 1px 0 rgba(255, 255, 255, 0.12);
 }
 
 .cinema,
-.control-glass,
-.glass-btn,
-.glass-btn-primary,
-.segment-thumb,
 .upload-emblem,
 .language-art i,
-.trim-handle i {
-  /* autoprefixer: ignore next */
-  -webkit-backdrop-filter: blur(20px) saturate(170%);
-  backdrop-filter: blur(20px) saturate(170%);
-}
-
-/* Eliminate nested GPU blur passes on controls inside blurred panels or scrolling cards */
-.glass-panel .glass-btn,
-.glass-panel .glass-btn-primary,
-.glass-panel .control-glass,
-.glass-panel .segment-thumb,
-.glass-panel .language-art i,
-.glass-panel .trim-handle i,
-.library-card .glass-btn,
-.library-card .glass-btn-primary,
-.settings-sheet .glass-btn,
-.settings-sheet .glass-btn-primary {
+.trim-handle i,
+.segment-thumb,
+.control-glass,
+.glass-btn,
+.glass-btn-primary {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
@@ -483,7 +476,7 @@ html[data-playing="true"] .ambience i {
 .glass-panel .control-glass,
 .library-card .glass-btn,
 .settings-sheet .glass-btn {
-  background: linear-gradient(164deg, rgba(224, 238, 255, 0.13), rgba(138, 178, 240, 0.045)), rgba(15, 26, 48, 0.72);
+  background: linear-gradient(164deg, rgba(224, 238, 255, 0.13), rgba(138, 178, 240, 0.045)), rgba(15, 26, 48, 0.78);
 }
 
 /* Living Glass Rim (@property --liquid-angle) for active AI tasks & primary CTAs */
@@ -1188,19 +1181,18 @@ summary:active {
   -webkit-tap-highlight-color: transparent;
 }
 
-/* Minimalist Single-Row Player Control Bar */
+/* Minimalist Single-Row Player Control Bar (Satin Optical Glass) */
 .player-controls {
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 9px 12px;
+  padding: 8px 12px;
   border-top: 1px solid rgba(212, 232, 255, 0.11);
   background:
     linear-gradient(164deg, rgba(204, 228, 255, 0.085), rgba(102, 140, 206, 0.025)),
-    rgba(7, 13, 27, 0.84);
-  /* autoprefixer: ignore next */
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  backdrop-filter: blur(24px) saturate(180%);
+    rgba(7, 13, 27, 0.94);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
 }
@@ -1551,7 +1543,6 @@ summary:active {
 .timeline[data-disabled="true"] .timeline-rail { opacity: 0.62; }
 
 .trim-fields,
-.dock-actions,
 .export-footer > div,
 .backup-buttons,
 .threshold-grid {
@@ -1605,15 +1596,37 @@ summary:active {
   font-size: 13px;
   color: var(--quiet);
   justify-content: center;
-  padding: 13px 0;
+  padding: 10px 0;
 }
 .range-caption b { color: #e4f2ff; font-weight: 580; }
 
-.dock-actions { gap: 10px; }
+.dock-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
 .automatic,
-.download-clip { grid-column: 1 / -1; }
-.automatic { min-height: 54px; }
-.dock-actions .glass-btn { min-height: 48px; }
+.download-clip { width: 100%; }
+.automatic { min-height: 50px; }
+
+.dock-secondary-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+  width: 100%;
+}
+.dock-secondary-actions .glass-btn {
+  min-height: 46px;
+  padding: 8px 10px;
+  gap: 6px;
+  font-size: 13.5px;
+  white-space: nowrap;
+}
+.dock-secondary-actions .glass-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dock-srt-import { cursor: pointer; }
 .dock-actions .glass-btn:disabled { opacity: 0.56; }
 
 .download-clip {
@@ -1622,16 +1635,16 @@ summary:active {
   box-shadow: inset 0 1px 0 rgba(196, 255, 240, 0.36), inset 0 0 0 1px rgba(107, 232, 203, 0.3), 0 8px 20px -10px rgba(18, 184, 134, 0.45);
   animation: liquid-rise var(--dur-mid) var(--ease-silk) backwards;
 }
-.trim-note { grid-column: 1 / -1; text-align: center; color: var(--quiet); font-size: 12px; line-height: 1.6; }
+.trim-note { text-align: center; color: var(--quiet); font-size: 12px; line-height: 1.5; }
 .download-clip small { font-size: 12px; opacity: 0.85; }
 
 .privacy {
-  margin-top: 18px;
+  margin-top: 14px;
   padding-inline: 8px;
   color: var(--dim);
   gap: 7px;
   font-size: 12px;
-  line-height: 1.6;
+  line-height: 1.5;
 }
 .privacy span:last-child { margin-left: auto; }
 
@@ -3090,71 +3103,282 @@ select.glass-input {
    RESPONSIVE LAYOUTS, IPADOS STANDALONE PWA, SPLIT VIEW & COARSE TOUCH
    ========================================================================== */
 
-@media (min-width: 1024px) {
-  .cinema[data-loaded="true"] ~ .dock .dock-actions {
-    grid-template-columns: 1.72fr 1fr 1fr;
-    gap: 9px;
+/* Locked Full-Viewport Workspace Shell on Landscape iPad & Desktop (>= 960px) */
+@media (min-width: 960px) {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
   }
-  .cinema[data-loaded="true"] ~ .dock .automatic { grid-column: auto; }
-  .cinema[data-loaded="true"] ~ .dock .dock-actions button,
-  .cinema[data-loaded="true"] ~ .dock .dock-actions label.glass-btn {
-    padding: 7px 10px;
-    gap: 6px;
-    font-size: clamp(13px, 1.12vw, 15px);
-    text-wrap: balance;
+
+  .studio {
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    padding:
+      calc(var(--safe-top) + 10px)
+      calc(var(--gutter) + var(--safe-right))
+      calc(var(--safe-bottom) + 8px)
+      calc(var(--gutter) + var(--safe-left));
   }
-  .cinema[data-loaded="true"] ~ .dock .dock-actions .automatic {
-    font-size: clamp(14px, 1.25vw, 16.5px);
+
+  .topbar {
+    position: relative;
+    top: auto;
+    flex: none;
+    min-height: 54px;
+    padding: 6px 10px 6px 12px;
+    margin-bottom: 10px;
   }
-  .cinema[data-loaded="true"] ~ .dock .range-caption { padding-block: 7px; }
-}
 
-@media (min-width: 1024px) and (max-height: 880px) {
-  .cinema[data-loaded="true"] ~ .dock .timeline { margin: 0; }
-  .cinema[data-loaded="true"] ~ .dock .range-caption { padding-block: 5px; }
-}
-
-@media (min-width: 1024px) and (max-width: 1199px) {
-  :root { --gutter: 18px; --pad: 16px; }
-  .inspector > .segments button { font-size: 13px; gap: 5px; }
-  .cinema-bar { padding: 11px 14px; gap: 10px; }
-  .cinema-bar-meta { padding-bottom: 10px; }
-  .cinema-bar .segments { max-width: 320px; }
-  .dock-header { gap: 7px; }
-}
-
-@media (min-width: 1024px) and (max-height: 970px) {
-  :root { --bar-top: calc(var(--safe-top) + 12px); --gap: 15px; --pad: 17px; }
-  .topbar { padding-block: 8px; min-height: 62px; }
-  .timeline { margin-block: 4px; }
-  .trim-field { grid-template-columns: minmax(0, 1fr) 45px 45px; border-radius: 16px; }
-  .trim-field label { grid-column: auto; border: 0; padding: 2px 10px; }
-  .trim-field input { width: 119px; letter-spacing: -0.04em; }
-  .snap-btn { border-left: 1px solid var(--rule); }
-  .snap-btn span { display: none; }
-  .range-caption { padding: 9px 0; }
-  .automatic { min-height: 50px; }
-  .dock-actions .glass-btn { min-height: 45px; }
-  .privacy { margin-top: 12px; }
-}
-
-@media (min-width: 1024px) and (max-height: 810px) {
-  :root { --gap: 12px; --pad: 14px; }
-  .cinema[data-loaded="false"] .cinema-screen {
-    height: clamp(290px, 42vh, 400px);
-    height: clamp(290px, 42dvh, 400px);
+  .studio-view {
+    flex: 1;
     min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
   }
-  .cinema[data-loaded="false"] .cinema-screen { aspect-ratio: auto; }
+
+  .studio-view[hidden] {
+    display: none !important;
+  }
+
+  .library-page {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: calc(18px + var(--safe-bottom));
+  }
+
+  .draft-banner {
+    flex: none;
+    margin-bottom: 10px;
+    padding: 9px 14px;
+  }
+
+  .workspace {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+    gap: clamp(12px, 1.35vw, 20px);
+    align-items: stretch;
+  }
+
+  .stage,
+  .inspector-frame {
+    grid-column: auto;
+    min-height: 0;
+    height: 100%;
+  }
+
+  .stage {
+    gap: 10px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    padding-right: 2px;
+  }
+
+  .stage > * {
+    flex: none;
+  }
+
+  .inspector-frame {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .inspector {
+    position: relative;
+    inset: auto;
+    flex: 1;
+    min-height: 0;
+    height: 100%;
+    padding: 15px 16px;
+  }
+
+  .cinema[data-loaded="false"] .cinema-screen {
+    aspect-ratio: auto;
+    height: clamp(185px, 31dvh, 275px);
+    min-height: 185px;
+  }
+
+  .cinema[data-loaded="true"] .cinema-screen {
+    max-height: clamp(185px, 35dvh, 380px);
+  }
+
+  .drop-target {
+    padding: 14px 16px 16px;
+  }
+
+  .upload-emblem {
+    height: 54px;
+    margin-bottom: 10px;
+  }
+
+  .drop-target strong {
+    font-size: clamp(19px, 1.55vw, 24px);
+  }
+
+  .drop-target > span:not(.upload-emblem) {
+    font-size: 13px;
+    margin-top: 3px;
+  }
+
+  .drop-target small {
+    margin-top: 9px;
+    padding: 4px 12px;
+  }
+
+  .cinema-bar {
+    padding: 9px 13px;
+    gap: 7px;
+    border-radius: 22px;
+  }
+
+  .cinema-bar-meta {
+    padding-bottom: 7px;
+    gap: 8px 10px;
+  }
+
+  .dock {
+    padding: 12px 14px;
+    border-radius: 24px;
+  }
+
+  .dock-header {
+    gap: 7px;
+  }
+
+  .timeline {
+    padding: 6px 22px;
+    margin: 4px 0;
+  }
+
+  .timeline-rail {
+    height: 28px;
+  }
+
+  .trim-handle {
+    height: 44px;
+    top: calc(50% - 22px);
+  }
+
+  .trim-handle i {
+    height: 34px;
+    width: 22px;
+  }
+
+  .trim-field {
+    grid-template-columns: minmax(0, 1fr) 44px 44px;
+    border-radius: 15px;
+  }
+
+  .trim-field label {
+    grid-column: auto;
+    border: 0;
+    padding: 0 10px;
+  }
+
+  .trim-field input {
+    width: 112px;
+    height: 44px;
+    letter-spacing: -0.04em;
+  }
+
+  .snap-btn {
+    min-height: 44px;
+    border-left: 1px solid var(--rule);
+  }
+
+  .snap-btn span {
+    display: none;
+  }
+
+  .range-caption {
+    padding: 6px 0;
+    font-size: 12.5px;
+  }
+
+  .dock-actions {
+    gap: 8px;
+  }
+
+  .automatic {
+    min-height: 46px;
+    font-size: 15px;
+  }
+
+  .dock-secondary-actions {
+    gap: 8px;
+  }
+
+  .dock-secondary-actions .glass-btn {
+    min-height: 44px;
+    padding: 6px 8px;
+    gap: 5px;
+    font-size: 13px;
+  }
+
+  .privacy {
+    flex: none;
+    margin-top: 6px;
+    padding-block: 2px;
+    font-size: 11px;
+    line-height: 1.4;
+  }
+}
+
+@media (min-width: 960px) and (max-width: 1199px) {
+  :root { --gutter: 14px; --pad: 14px; }
+  .inspector > .segments button { font-size: 13px; gap: 5px; }
+  .cinema-bar .segments { max-width: 310px; }
+  .dock-secondary-actions .glass-btn { font-size: 12.5px; padding: 6px 7px; }
+}
+
+/* Extra-tight vertical budget for iPad Gen 11 Safari Landscape (~720px-820px viewport height) */
+@media (min-width: 960px) and (max-height: 840px) {
+  .studio {
+    padding-top: calc(var(--safe-top) + 8px);
+    padding-bottom: calc(var(--safe-bottom) + 6px);
+  }
+  .topbar {
+    min-height: 50px;
+    padding: 5px 9px 5px 11px;
+    margin-bottom: 8px;
+  }
+  .app-mark { width: 38px; height: 38px; border-radius: 12px; }
+  .stage { gap: 8px; }
+  .cinema[data-loaded="false"] .cinema-screen {
+    height: clamp(168px, 27dvh, 224px);
+    min-height: 168px;
+  }
+  .cinema[data-loaded="true"] .cinema-screen {
+    max-height: clamp(168px, 30dvh, 255px);
+  }
+  .cinema-bar { padding: 7px 12px; gap: 6px; }
+  .cinema-bar-meta { padding-bottom: 6px; }
+  .dock { padding: 10px 13px; }
+  .range-caption { padding: 4px 0; }
+  .automatic { min-height: 44px; font-size: 14.5px; }
+  .privacy { margin-top: 4px; }
 }
 
 @media (max-width: 1199px) {
   .library-grid { gap: 15px; }
 }
 
-@media (max-width: 1023px) {
+/* Portrait iPad, Split View & Mobile (< 960px): smooth natural vertical scroll */
+@media (max-width: 959px) {
   .inspector-frame { min-height: 0; }
-  .inspector { position: relative; min-height: 580px; }
+  .inspector { position: relative; min-height: 560px; }
   .pane { position: relative; }
   .pane[aria-hidden="true"] { display: none; }
   .library-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px; }
@@ -3214,10 +3438,22 @@ select.glass-input {
 
 @media (max-width: 560px) {
   .trim-fields { grid-template-columns: minmax(0, 1fr); }
-  .dock-actions .glass-btn:not(.download-clip) svg { display: none; }
   .cue-row { padding-inline: 10px 10px; }
   .cue-time { font-size: 12px; gap: 5px; }
   .automatic, .export-footer button { font-size: 13px; }
+}
+
+/* Fold 3 secondary dock actions cleanly to 2 columns on narrow viewports (< 520px) */
+@media (max-width: 519px) {
+  .dock-secondary-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .dock-secondary-actions > :last-child {
+    grid-column: 1 / -1;
+  }
+  .dock-secondary-actions .glass-btn svg {
+    display: none;
+  }
 }
 
 @media (max-height: 540px) {
@@ -3253,6 +3489,8 @@ select.glass-input {
   .search-line .glass-btn,
   .pagination .glass-btn,
   .dock-header .glass-btn,
+  .dock-secondary-actions .glass-btn,
+  .snap-btn,
   .library-btn-compact,
   .library-edit-btn {
     min-width: 44px;
@@ -3268,7 +3506,7 @@ select.glass-input {
     min-width: 0;
     max-width: 100%;
   }
-  .topbar { max-width: 100%; gap: 8px; padding: 9px 11px; }
+  .topbar { max-width: 100%; gap: 8px; padding: 7px 10px; }
   .brand { min-width: 0; }
   .utilities { gap: 7px; flex-shrink: 1; min-width: 0; }
   .model-picker { padding-inline: 12px; gap: 8px; }

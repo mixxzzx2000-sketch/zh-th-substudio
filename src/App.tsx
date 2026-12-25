@@ -1232,26 +1232,32 @@ export default function App() {
 
     const rootStyle = document.documentElement.style;
     let rafId = 0;
-    let lastVvh = '';
-    let lastKb = '';
+    let lastKb = '0px';
 
-    const applyViewportMetrics = () => {
+    const isEditableElement = (el: Element | null): boolean => {
+      if (!el || !(el instanceof HTMLElement)) return false;
+      if (el.isContentEditable) return true;
+      const tag = el.tagName;
+      if (tag === 'TEXTAREA') return true;
+      if (tag === 'INPUT') {
+        const type = ((el as HTMLInputElement).type || 'text').toLowerCase();
+        return !['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'file'].includes(
+          type,
+        );
+      }
+      return false;
+    };
+
+    const applyKeyboardInset = () => {
       rafId = 0;
       const isPinchZoomed = typeof vv.scale === 'number' && vv.scale > 1.05;
-      const nextVvh = isPinchZoomed
-        ? '100dvh'
-        : `${Math.max(240, Math.round(vv.height))}px`;
-      const occludedBottom = Math.max(
-        0,
-        Math.round(window.innerHeight - vv.height - vv.offsetTop),
-      );
-      const kbInset = !isPinchZoomed && occludedBottom >= 80 ? occludedBottom : 0;
-      const nextKb = `${kbInset}px`;
+      const heightDiff = Math.round(window.innerHeight - vv.height);
+      const keyboardOpen =
+        !isPinchZoomed &&
+        heightDiff > 120 &&
+        isEditableElement(document.activeElement);
+      const nextKb = keyboardOpen ? `${heightDiff}px` : '0px';
 
-      if (nextVvh !== lastVvh) {
-        lastVvh = nextVvh;
-        rootStyle.setProperty('--vvh', nextVvh);
-      }
       if (nextKb !== lastKb) {
         lastKb = nextKb;
         rootStyle.setProperty('--kb-inset', nextKb);
@@ -1260,24 +1266,21 @@ export default function App() {
 
     const scheduleSync = () => {
       if (rafId !== 0) return;
-      rafId = window.requestAnimationFrame(applyViewportMetrics);
+      rafId = window.requestAnimationFrame(applyKeyboardInset);
     };
 
-    applyViewportMetrics();
+    rootStyle.setProperty('--kb-inset', '0px');
     vv.addEventListener('resize', scheduleSync);
-    vv.addEventListener('scroll', scheduleSync);
-    window.addEventListener('resize', scheduleSync);
-    window.addEventListener('orientationchange', scheduleSync);
+    document.addEventListener('focusin', scheduleSync);
+    document.addEventListener('focusout', scheduleSync);
 
     return () => {
       if (rafId !== 0) {
         window.cancelAnimationFrame(rafId);
       }
       vv.removeEventListener('resize', scheduleSync);
-      vv.removeEventListener('scroll', scheduleSync);
-      window.removeEventListener('resize', scheduleSync);
-      window.removeEventListener('orientationchange', scheduleSync);
-      rootStyle.removeProperty('--vvh');
+      document.removeEventListener('focusin', scheduleSync);
+      document.removeEventListener('focusout', scheduleSync);
       rootStyle.removeProperty('--kb-inset');
     };
   }, []);
@@ -4018,13 +4021,19 @@ export default function App() {
                 onClick={() => transcribe(true)}>
                 <AudioLines size={22} />ถอดเสียงจีนและแปลไทยอัตโนมัติ
               </button>
-              <button type="button" className="glass-btn" disabled={!canProcess} onClick={() => transcribe(false)}>
-                <Mic size={18} />ถอดเสียงอย่างเดียว
-              </button><label className="glass-btn" style={{ cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "6px" }}><input type="file" accept=".srt,.txt,text/plain" style={{ display: "none" }} onChange={async (e) => { const file = e.target.files?.[0]; if (!file) return; const raw = (await file.text()).replace(/^\uFEFF/, "").replace(/\r\n/g, "\n"); const isTh = /[ก-๙]/.test(raw); const toSec = (ts: string): number => { const m = ts.trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/); return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000 : 0; }; const parsed: SubtitleCue[] = []; let idx = 0; for (const blk of raw.split(/\n{2,}/)) { const lines = blk.split("\n").map((l) => l.trim()).filter(Boolean); const ti = lines.findIndex((l) => l.includes("-->")); if (ti < 0) continue; const ps = (lines[ti] ?? "").split("-->"); if (ps.length < 2) continue; const txt = lines.slice(ti + 1).join("\n").trim(); if (!txt) continue; idx += 1; parsed.push({ id: idx, start: toSec(ps[0] ?? ""), end: toSec(ps[1] ?? ""), zh: isTh ? "" : txt, th: isTh ? txt : "" }); } if (parsed.length > 0) setCues(parsed); e.target.value = ""; }} />นำเข้า .srt</label>
-              <button type="button" className="glass-btn" disabled={!canProcess}
-                title="การตัดแบบไม่เข้ารหัสใหม่อาจเริ่มใกล้คีย์เฟรมของวิดีโอต้นฉบับ" onClick={trimVideo}>
-                <Scissors size={18} />ตัดคลิป Lossless
-              </button>
+              <div className="dock-secondary-actions">
+                <button type="button" className="glass-btn" disabled={!canProcess} onClick={() => transcribe(false)}>
+                  <Mic size={17} aria-hidden="true" /><span>ถอดเสียงอย่างเดียว</span>
+                </button>
+                <label className="glass-btn dock-srt-import">
+                  <input type="file" accept=".srt,.txt,text/plain" style={{ display: "none" }} onChange={async (e) => { const file = e.target.files?.[0]; if (!file) return; const raw = (await file.text()).replace(/^\uFEFF/, "").replace(/\r\n/g, "\n"); const isTh = /[ก-๙]/.test(raw); const toSec = (ts: string): number => { const m = ts.trim().match(/(\d+):(\d+):(\d+)[,.](\d+)/); return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000 : 0; }; const parsed: SubtitleCue[] = []; let idx = 0; for (const blk of raw.split(/\n{2,}/)) { const lines = blk.split("\n").map((l) => l.trim()).filter(Boolean); const ti = lines.findIndex((l) => l.includes("-->")); if (ti < 0) continue; const ps = (lines[ti] ?? "").split("-->"); if (ps.length < 2) continue; const txt = lines.slice(ti + 1).join("\n").trim(); if (!txt) continue; idx += 1; parsed.push({ id: idx, start: toSec(ps[0] ?? ""), end: toSec(ps[1] ?? ""), zh: isTh ? "" : txt, th: isTh ? txt : "" }); } if (parsed.length > 0) setCues(parsed); e.target.value = ""; }} />
+                  <FileText size={17} aria-hidden="true" /><span>นำเข้า .srt</span>
+                </label>
+                <button type="button" className="glass-btn" disabled={!canProcess}
+                  title="การตัดแบบไม่เข้ารหัสใหม่อาจเริ่มใกล้คีย์เฟรมของวิดีโอต้นฉบับ" onClick={trimVideo}>
+                  <Scissors size={17} aria-hidden="true" /><span>ตัดคลิป Lossless</span>
+                </button>
+              </div>
               {trimmedVideo && (
                 <>
                   <button type="button" className="glass-btn download-clip"
