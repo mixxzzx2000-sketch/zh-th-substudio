@@ -694,6 +694,9 @@ export default function App() {
   const activeLibraryIdRef = useRef<string | null>(null);
   const pendingResumeTimeRef = useRef<number | null>(null);
   const lastToggleAtRef = useRef<number>(0);
+  const lastPlayButtonAtRef = useRef<number>(0);
+  const lastPlayAttemptAtRef = useRef<number>(0);
+  const intentionalPauseAtRef = useRef<number>(0);
   const persistPlaybackPositionRef = useRef<
     (force: boolean, options?: { resetToStart?: boolean }) => void
   >(() => undefined);
@@ -1029,6 +1032,7 @@ export default function App() {
 
   const replaceVideoSource = useCallback((nextFile: File) => {
     // Purge WebKit media decoder buffers before revoking old Blob URL.
+    intentionalPauseAtRef.current = Date.now();
     releaseVideoElement(videoRef.current);
 
     const prevUrl = videoUrlRef.current;
@@ -1290,6 +1294,7 @@ export default function App() {
   useEffect(() => {
     return () => {
       persistPlaybackPositionRef.current(true);
+      intentionalPauseAtRef.current = Date.now();
       releaseVideoElement(videoRef.current);
       if (videoUrlRef.current) {
         URL.revokeObjectURL(videoUrlRef.current);
@@ -1371,8 +1376,9 @@ export default function App() {
 
     const previewEnd = previewEndRef.current;
 
-    if (previewEnd !== null && rawTime >= previewEnd) {
+    if (!video.seeking && previewEnd !== null && rawTime >= previewEnd) {
       previewEndRef.current = null;
+      intentionalPauseAtRef.current = Date.now();
       video.pause();
       video.currentTime = previewEnd;
       currentTimeRef.current = previewEnd;
@@ -1674,6 +1680,7 @@ export default function App() {
     }
 
     persistPlaybackPosition(true);
+    intentionalPauseAtRef.current = Date.now();
     videoRef.current?.pause();
     previewEndRef.current = null;
     pendingResumeTimeRef.current = null;
@@ -1822,6 +1829,7 @@ export default function App() {
       const resumeTarget = hasResumableTime ? savedTime : null;
       const initialDisplayTime = resumeTarget ?? 0;
 
+      intentionalPauseAtRef.current = Date.now();
       videoRef.current?.pause();
       previewEndRef.current = null;
       pendingResumeTimeRef.current = resumeTarget;
@@ -2054,13 +2062,47 @@ export default function App() {
     setCurrentTime(nextTime);
   }, [syncTimeDom]);
 
-  function togglePlayback() {
+  function playOnly() {
     const video = videoRef.current;
     if (!video || !ready) return;
 
-    const now = performance.now();
-    if (now - lastToggleAtRef.current < 180) return;
-    lastToggleAtRef.current = now;
+    const nowPerf = performance.now();
+    lastPlayButtonAtRef.current = nowPerf;
+
+    if (tapTimerRef.current !== null) {
+      window.clearTimeout(tapTimerRef.current);
+      tapTimerRef.current = null;
+    }
+
+    previewEndRef.current = null;
+    pendingResumeTimeRef.current = null;
+
+    if (video.paused || video.ended) {
+      lastToggleAtRef.current = nowPerf;
+      lastPlayAttemptAtRef.current = Date.now();
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        void playPromise.catch((error: unknown) => {
+          const errName =
+            error instanceof Error && error.name ? error.name : 'PlayError';
+          const errMsg =
+            error instanceof Error && error.message ? `: ${error.message}` : '';
+          notify('error', `Safari ปฏิเสธการเล่นวิดีโอ (${errName}${errMsg})`);
+        });
+      }
+    }
+  }
+
+  function togglePlayback(fromPlayButton = false) {
+    const video = videoRef.current;
+    if (!video || !ready) return;
+
+    const nowPerf = performance.now();
+    if (fromPlayButton) {
+      lastPlayButtonAtRef.current = nowPerf;
+    }
+    if (nowPerf - lastToggleAtRef.current < 400) return;
+    lastToggleAtRef.current = nowPerf;
 
     if (tapTimerRef.current !== null) {
       window.clearTimeout(tapTimerRef.current);
@@ -2072,6 +2114,7 @@ export default function App() {
     pendingResumeTimeRef.current = null;
 
     if (video.paused || video.ended) {
+      lastPlayAttemptAtRef.current = Date.now();
       const playPromise = video.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         void playPromise.catch((error: unknown) => {
@@ -2083,6 +2126,7 @@ export default function App() {
         });
       }
     } else {
+      intentionalPauseAtRef.current = Date.now();
       video.pause();
     }
   }
@@ -2161,6 +2205,9 @@ export default function App() {
   function handleVideoTap(event: MouseEvent<HTMLVideoElement>) {
     event.stopPropagation();
     if (!ready) return;
+    if (performance.now() - lastPlayButtonAtRef.current < 450) {
+      return;
+    }
 
     if (speedMenuOpen || tunerOpen) {
       setSpeedMenuOpen(false);
@@ -2316,6 +2363,7 @@ export default function App() {
     syncTimeDom(start, durationRef.current);
     setCurrentTime(start);
 
+    lastPlayAttemptAtRef.current = Date.now();
     const playPromise = video.play();
     if (playPromise && typeof playPromise.catch === 'function') {
       void playPromise.catch((error: unknown) => {
@@ -2428,6 +2476,7 @@ export default function App() {
     const source = file;
     const selection = { ...range };
 
+    intentionalPauseAtRef.current = Date.now();
     videoRef.current?.pause();
     setTrimmedVideo(null);
 
@@ -2657,6 +2706,7 @@ export default function App() {
     } = params;
 
     setPendingDraft(null);
+    intentionalPauseAtRef.current = Date.now();
     videoRef.current?.pause();
 
     void runJob(
@@ -3242,6 +3292,7 @@ export default function App() {
                 setLibraryOpen(false);
                 return;
               }
+              intentionalPauseAtRef.current = Date.now();
               videoRef.current?.pause();
               persistPlaybackPosition(true);
               setFiltersOpen(false);
@@ -3429,7 +3480,7 @@ export default function App() {
             <div className="cinema-screen">
               {videoURL ? (
                 <>
-                  <video key={videoURL} ref={videoRef} src={videoURL} playsInline muted={muted} preload="metadata"
+                  <video key={videoURL} ref={videoRef} src={videoURL} playsInline muted={muted} preload="auto"
                     onClick={handleVideoTap}
                     onVolumeChange={event => setMuted(event.currentTarget.muted || event.currentTarget.volume === 0)}
                     onLoadedMetadata={handleMetadata}
@@ -3443,11 +3494,28 @@ export default function App() {
                       pendingResumeTimeRef.current = null;
                       setPlaying(true);
                     }}
-                    onPause={() => {
+                    onPause={event => {
+                      const v = event.currentTarget;
+                      const now = Date.now();
+                      const sincePlayAttempt = now - lastPlayAttemptAtRef.current;
+                      const sinceIntentionalPause = now - intentionalPauseAtRef.current;
+
                       setPlaying(false);
                       previewEndRef.current = null;
                       syncPlayback(true);
                       persistPlaybackPosition(true);
+
+                      if (
+                        lastPlayAttemptAtRef.current > 0 &&
+                        sincePlayAttempt <= 2000 &&
+                        sinceIntentionalPause > 500 &&
+                        !v.ended
+                      ) {
+                        notify(
+                          'error',
+                          `Safari หยุดเล่นเอง (rs=${v.readyState} ns=${v.networkState} seek=${v.seeking ? 1 : 0} t=${v.currentTime.toFixed(1)} err=${v.error?.code ?? 0})`,
+                        );
+                      }
                     }}
                     onEnded={() => {
                       setPlaying(false);
@@ -3455,27 +3523,38 @@ export default function App() {
                       pendingResumeTimeRef.current = null;
                       persistPlaybackPosition(true, { resetToStart: true });
                     }}
-                    onError={() => {
+                    onError={event => {
+                      const v = event.currentTarget;
+                      const code = v.error?.code ?? 0;
+                      const detail = v.error?.message ? `: ${v.error.message}` : '';
                       setPlaying(false);
                       setDuration(0);
-                      notify('error', 'Safari ไม่สามารถเล่นไฟล์นี้ได้ กรุณาตรวจสอบรูปแบบวิดีโอและตัวเข้ารหัส');
+                      notify(
+                        'error',
+                        `Safari ไม่สามารถเล่นไฟล์นี้ได้ (code=${code}${detail})`,
+                      );
                     }} />
-                  {!playing && (
-                    <button
-                      type="button"
-                      className="cinema-play-overlay"
-                      aria-label="เล่นวิดีโอ"
-                      disabled={!ready}
-                      onPointerDown={event => event.stopPropagation()}
-                      onClick={event => {
-                        event.stopPropagation();
-                        togglePlayback();
-                        if (isFullscreen) revealFsControls();
-                      }}
-                    >
-                      <Play size={30} fill="currentColor" aria-hidden="true" />
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="cinema-play-overlay"
+                    aria-label="เล่นวิดีโอ"
+                    aria-hidden={playing}
+                    tabIndex={playing ? -1 : 0}
+                    disabled={!ready}
+                    style={{
+                      opacity: playing ? 0 : ready ? 1 : 0.52,
+                      pointerEvents: playing ? 'none' : 'auto',
+                      transition: 'opacity 180ms ease',
+                    }}
+                    onPointerDown={event => event.stopPropagation()}
+                    onClick={event => {
+                      event.stopPropagation();
+                      playOnly();
+                      if (isFullscreen) revealFsControls();
+                    }}
+                  >
+                    <Play size={30} fill="currentColor" aria-hidden="true" />
+                  </button>
                   {seekHud && (
                     <div
                       key={seekHud.key}
@@ -3682,7 +3761,7 @@ export default function App() {
                   disabled={!ready}
                   onClick={event => {
                     event.stopPropagation();
-                    togglePlayback();
+                    togglePlayback(true);
                     if (isFullscreen) revealFsControls();
                   }}
                 >

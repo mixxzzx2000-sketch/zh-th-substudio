@@ -961,10 +961,29 @@ async function readVideoFromOpfs(
 
     const storedFile = await handle.getFile();
 
-    return new File([storedFile], fileName, {
-      type: mimeType || storedFile.type || 'video/mp4',
-      lastModified,
-    });
+    // Return native disk-backed OPFS File directly when it already carries a video/* MIME type.
+    if (storedFile.type && storedFile.type.startsWith('video/')) {
+      return storedFile;
+    }
+
+    // For .bin OPFS files without MIME type, tag MIME via zero-copy slice instead of composite array wrapping.
+    const targetMime = mimeType || 'video/mp4';
+    const typedBlob = storedFile.slice(0, storedFile.size, targetMime);
+    try {
+      Object.defineProperties(typedBlob, {
+        name: { value: fileName || storedFile.name, enumerable: true },
+        lastModified: {
+          value: lastModified || storedFile.lastModified || Date.now(),
+          enumerable: true,
+        },
+      });
+      return typedBlob as File;
+    } catch {
+      return new File([storedFile], fileName, {
+        type: targetMime,
+        lastModified,
+      });
+    }
   } catch {
     return null;
   }
