@@ -56,7 +56,8 @@ export class ErrorBoundary extends Component<
           display: 'grid',
           placeItems: 'center',
           padding: '24px 16px',
-          background: '#050811',
+          background:
+            'radial-gradient(ellipse 90% 60% at 50% -10%, rgba(28, 74, 156, 0.22), transparent 62%), #04070f',
           color: '#f5f8ff',
           fontFamily:
             '-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Sukhumvit Set", "Thonburi", sans-serif',
@@ -65,12 +66,12 @@ export class ErrorBoundary extends Component<
         <section
           style={{
             width: 'min(480px, 100%)',
-            padding: '24px 22px',
-            borderRadius: '26px',
+            padding: '26px 24px',
+            borderRadius: '28px',
             background:
-              'linear-gradient(155deg, rgba(220, 238, 255, 0.14), rgba(96, 130, 184, 0.06) 52%, rgba(164, 198, 255, 0.04)), rgba(14, 23, 42, 0.92)',
+              'linear-gradient(154deg, rgba(226, 240, 255, 0.13), rgba(92, 128, 186, 0.055) 52%, rgba(164, 198, 255, 0.04)), rgba(11, 18, 34, 0.92)',
             boxShadow:
-              'inset 0 1px 0 rgba(255, 255, 255, 0.28), inset 0 0 0 1px rgba(206, 228, 255, 0.16), 0 24px 56px -18px rgba(0, 0, 0, 0.78)',
+              'inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 1px 0 0 rgba(255, 255, 255, 0.09), inset 0 -1px 0 rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(206, 228, 255, 0.14), 0 28px 64px -18px rgba(0, 0, 0, 0.82)',
             display: 'flex',
             flexDirection: 'column',
             gap: '14px',
@@ -81,7 +82,7 @@ export class ErrorBoundary extends Component<
               margin: 0,
               fontSize: '19px',
               fontWeight: 650,
-              lineHeight: 1.38,
+              lineHeight: 1.4,
               color: '#ffffff',
             }}
           >
@@ -94,8 +95,8 @@ export class ErrorBoundary extends Component<
             style={{
               margin: 0,
               fontSize: '14px',
-              lineHeight: 1.6,
-              color: '#afbdd4',
+              lineHeight: 1.62,
+              color: '#b4c4dd',
             }}
           >
             {chunkFailure
@@ -143,9 +144,9 @@ export class ErrorBoundary extends Component<
                 fontSize: '15px',
                 fontWeight: 630,
                 background:
-                  'linear-gradient(172deg, #39adff 0%, #1389ff 43%, #0068ee 100%)',
+                  'linear-gradient(172deg, #42b4ff 0%, #1488ff 46%, #0064e6 100%)',
                 boxShadow:
-                  'inset 0 1px 0 rgba(211, 245, 255, 0.7), 0 8px 24px -8px rgba(0, 122, 255, 0.65)',
+                  'inset 0 1px 0 rgba(218, 246, 255, 0.72), 0 10px 26px -8px rgba(0, 122, 255, 0.65)',
               }}
             >
               รีโหลดหน้าเว็บ
@@ -162,9 +163,9 @@ export class ErrorBoundary extends Component<
                 color: '#eef5ff',
                 fontSize: '14px',
                 fontWeight: 560,
-                background: 'rgba(157, 183, 222, 0.16)',
+                background: 'rgba(148, 182, 232, 0.14)',
                 boxShadow:
-                  'inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 0 0 1px rgba(206, 228, 255, 0.16)',
+                  'inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 0 0 1px rgba(206, 228, 255, 0.15)',
               }}
             >
               ลองอีกครั้ง

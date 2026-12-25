@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -772,7 +772,7 @@ function LibraryPage({
           </div>
         ) : (
           <div className="library-grid">
-            {items.map(item => {
+            {items.map((item, index) => {
               const isActive = item.id === activeLibraryId;
               const isOpening = openingId === item.id;
               const isDeleting = deletingId === item.id;
@@ -791,6 +791,8 @@ function LibraryPage({
                   ? Math.min(1, Math.max(0, savedPlaybackTime / item.duration))
                   : 0;
               const progressPercent = Math.round(progressRatio * 100);
+              const showWatchProgress =
+                (hasResumeTime && item.duration > 0) || progressRatio > 0;
               const progressLabel = hasResumeTime
                 ? `ดูค้างไว้ ${formatClock(savedPlaybackTime)}`
                 : progressPercent >= 98
@@ -807,6 +809,7 @@ function LibraryPage({
                   key={item.id}
                   className="library-card"
                   data-active={isActive}
+                  style={{ '--stagger-i': Math.min(index, 7) } as CSSProperties}
                 >
                   <div className="library-thumb-wrap">
                     {item.thumbnailDataUrl ? (
@@ -834,16 +837,19 @@ function LibraryPage({
                       </span>
                     </div>
 
-                    <div
-                      className="library-watch-track"
-                      role="progressbar"
-                      aria-label={`ความคืบหน้าการรับชม ${item.title}`}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={progressPercent}
-                    >
-                      <span style={{ transform: `scaleX(${progressRatio})` }} />
-                    </div>
+                    {showWatchProgress && (
+                      <div
+                        className="library-watch-track"
+                        data-resumable={hasResumeTime}
+                        role="progressbar"
+                        aria-label={`ความคืบหน้าการรับชม ${item.title}`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={progressPercent}
+                      >
+                        <span style={{ transform: `scaleX(${progressRatio})` }} />
+                      </div>
+                    )}
                   </div>
 
                   <div className="library-card-body">

@@ -799,6 +799,14 @@ export default function App() {
   }, [playbackRate, videoURL]);
 
   useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.dataset.playing = playing ? 'true' : 'false';
+    return () => {
+      document.documentElement.dataset.playing = 'false';
+    };
+  }, [playing]);
+
+  useEffect(() => {
     syncTimeDom(currentTimeRef.current, duration);
   }, [duration, videoURL, syncTimeDom]);
 
@@ -3250,7 +3258,12 @@ export default function App() {
     const incomplete = state.status === 'done' && doneCount < batch.length;
 
     return (
-      <article key={state.batchIndex} className="batch-row" data-status={incomplete ? 'partial' : state.status}>
+      <article
+        key={state.batchIndex}
+        className="batch-row"
+        data-status={incomplete ? 'partial' : state.status}
+        style={{ '--stagger-i': Math.min(state.batchIndex, 7) } as CSSProperties}
+      >
         <div className="batch-line">
           <div>
             <h3>ชุดที่ {state.batchIndex + 1} <small>#{state.startId}–{state.endId}</small></h3>
@@ -3280,7 +3293,10 @@ export default function App() {
               <path d="M5 25h9m4 0h9" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" />
             </svg>
           </span>
-          <span>ZH→TH SubStudio</span>
+          <span className="brand-meta">
+            <span className="brand-name">ZH→TH SubStudio</span>
+            <small className="brand-sub">Obsidian Cinema</small>
+          </span>
         </h1>
 
         <div className="utilities">
@@ -3449,6 +3465,7 @@ export default function App() {
             aria-label="วิดีโอต้นฉบับ"
             data-drag={dragging}
             data-loaded={!!videoURL}
+            data-playing={playing}
             data-fullscreen={isFullscreen}
             data-tuner-open={tunerOpen}
             data-controls-hidden={isFullscreen && !fsControlsVisible}
@@ -3547,7 +3564,8 @@ export default function App() {
                     style={{
                       opacity: playing ? 0 : ready ? 1 : 0.52,
                       pointerEvents: playing ? 'none' : 'auto',
-                      transition: 'opacity 180ms ease',
+                      transform: playing ? 'scale(0.92)' : 'scale(1)',
+                      transition: 'opacity 220ms var(--ease-out-quiet), transform 280ms var(--ease-silk)',
                     }}
                     onPointerDown={event => event.stopPropagation()}
                     onClick={event => {
@@ -3879,7 +3897,7 @@ export default function App() {
             )}
           </section>
 
-          <section className="cinema-bar glass-panel enter" aria-label="ข้อมูลไฟล์และภาษาคำบรรยาย">
+          <section className="cinema-bar glass-panel enter" data-saving={savingLibrary} aria-label="ข้อมูลไฟล์และภาษาคำบรรยาย">
             {file && (
               <div className="cinema-bar-meta">
                 <div className="clip-info">
@@ -3930,7 +3948,7 @@ export default function App() {
             </div>
           </section>
 
-          <section className="dock glass-panel enter" aria-label="ตัดวิดีโอและถอดเสียง">
+          <section className="dock glass-panel enter" data-processing={isProcessing} aria-label="ตัดวิดีโอและถอดเสียง">
             <div className="dock-header">
               <h2><Scissors size={19} />ตัดคลิป</h2>
               <div className="playback-clock">
@@ -4021,7 +4039,7 @@ export default function App() {
         </div>
 
         <aside className="inspector-frame lg:col-span-5" aria-label="จัดการคำบรรยาย">
-          <div className="inspector glass-panel enter">
+          <div className="inspector glass-panel enter" data-processing={isProcessing}>
             <SegmentedControl<Tab> label="เครื่องมือคำบรรยาย" options={tabs} value={tab}
               onChange={next => {
                 setFiltersOpen(false);

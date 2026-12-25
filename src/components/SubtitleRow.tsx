@@ -53,7 +53,7 @@ function SubtitleRowComponent({
           onClick={() => onSeek(cue.start)}
         >
           <span>#{cue.id}</span>
-          {formatDisplayTime(cue.start)} <ArrowRight size={13} /> {formatDisplayTime(cue.end)}
+          {formatDisplayTime(cue.start)} <ArrowRight size={13} aria-hidden="true" /> {formatDisplayTime(cue.end)}
         </button>
         <button
           type="button"
@@ -62,7 +62,7 @@ function SubtitleRowComponent({
           disabled={!ready}
           onClick={() => onPlaySelection(cue.start, cue.end)}
         >
-          <Play size={14} fill="currentColor" />
+          <Play size={14} fill="currentColor" aria-hidden="true" />
         </button>
       </div>
       {cue.filteredOut && (
@@ -71,7 +71,7 @@ function SubtitleRowComponent({
         </p>
       )}
       <label className="cue-editor">
-        <span>ZH</span>
+        <span className="cue-lang-pill">ZH</span>
         <textarea
           lang="zh"
           rows={2}
@@ -85,7 +85,7 @@ function SubtitleRowComponent({
         />
       </label>
       <label className="cue-editor thai">
-        <span>TH</span>
+        <span className="cue-lang-pill">TH</span>
         <textarea
           lang="th"
           rows={2}
@@ -106,7 +106,7 @@ function SubtitleRowComponent({
         )}
         {cue.th.trim() && (
           <span className="success">
-            <CheckCircle2 size={13} /> แปลแล้ว
+            <CheckCircle2 size={13} aria-hidden="true" /> แปลแล้ว
           </span>
         )}
       </div>

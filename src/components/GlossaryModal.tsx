@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import {
   BookOpen,
   Check,
@@ -41,7 +41,7 @@ export function GlossaryModal(props: GlossaryModalProps) {
     setVisible(false);
     if (!rendered) return;
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const timer = window.setTimeout(() => setRendered(false), reduced ? 0 : 400);
+    const timer = window.setTimeout(() => setRendered(false), reduced ? 0 : 340);
     return () => window.clearTimeout(timer);
   }, [props.isOpen, rendered]);
 
@@ -466,7 +466,11 @@ function GlossaryDialog({
         ) : (
           <div className="glossary-rows">
             {activePreset.entries.map((entry, idx) => (
-              <div key={entry.id} className="glossary-row">
+              <div
+                key={entry.id}
+                className="glossary-row"
+                style={{ '--stagger-i': Math.min(idx, 7) } as CSSProperties}
+              >
                 <input
                   type="text"
                   className="glass-input"
