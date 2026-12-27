@@ -2861,6 +2861,13 @@ select.glass-input {
    ========================================================================== */
 
 /* Locked Full-Viewport Workspace Shell on Landscape iPad & Desktop (>= 960px) */
+@media (max-width: 959px) {
+  .stage > .cinema[data-loaded="true"]:not(.is-fullscreen) {
+    margin-inline: calc(6px - var(--gutter));
+    border-radius: 14px;
+  }
+}
+
 @media (min-width: 960px) {
   html,
   body,
@@ -2968,7 +2975,11 @@ select.glass-input {
   }
 
   .cinema[data-loaded="true"] .cinema-screen {
-    max-height: clamp(185px, 35dvh, 380px);
+    max-height: max(185px, 65dvh);
+  }
+
+  .workspace:has(.cinema[data-loaded="true"]) {
+    grid-template-columns: minmax(0, 2fr) minmax(380px, 1fr);
   }
 
   .drop-target {
@@ -3116,9 +3127,6 @@ select.glass-input {
   .cinema[data-loaded="false"] .cinema-screen {
     height: clamp(168px, 27dvh, 224px);
     min-height: 168px;
-  }
-  .cinema[data-loaded="true"] .cinema-screen {
-    max-height: clamp(168px, 30dvh, 255px);
   }
   .cinema-bar { padding: 7px 12px; gap: 6px; }
   .cinema-bar-meta { padding-bottom: 6px; }
