@@ -2862,7 +2862,7 @@ select.glass-input {
 
 /* Locked Full-Viewport Workspace Shell on Landscape iPad & Desktop (>= 960px) */
 @media (max-width: 959px) {
-  .stage > .cinema[data-loaded="true"]:not(.is-fullscreen) {
+  .stage > .cinema:not(.is-fullscreen) {
     margin-inline: calc(6px - var(--gutter));
     border-radius: 14px;
   }
@@ -2930,7 +2930,7 @@ select.glass-input {
     min-height: 0;
     overflow: hidden;
     display: grid;
-    grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+    grid-template-columns: minmax(0, 7fr) minmax(370px, 3fr);
     gap: clamp(12px, 1.35vw, 20px);
     align-items: stretch;
   }
@@ -2968,18 +2968,10 @@ select.glass-input {
     padding: 15px 16px;
   }
 
-  .cinema[data-loaded="false"] .cinema-screen {
-    aspect-ratio: auto;
-    height: clamp(185px, 31dvh, 275px);
-    min-height: 185px;
-  }
-
-  .cinema[data-loaded="true"] .cinema-screen {
-    max-height: max(185px, 65dvh);
-  }
-
-  .workspace:has(.cinema[data-loaded="true"]) {
-    grid-template-columns: minmax(0, 2fr) minmax(380px, 1fr);
+  .cinema[data-loaded] .cinema-screen {
+    aspect-ratio: 16 / 9;
+    min-height: 260px;
+    max-height: 70dvh;
   }
 
   .drop-target {
@@ -3124,10 +3116,6 @@ select.glass-input {
   }
   .app-mark { width: 38px; height: 38px; border-radius: 12px; }
   .stage { gap: 8px; }
-  .cinema[data-loaded="false"] .cinema-screen {
-    height: clamp(168px, 27dvh, 224px);
-    min-height: 168px;
-  }
   .cinema-bar { padding: 7px 12px; gap: 6px; }
   .cinema-bar-meta { padding-bottom: 6px; }
   .dock { padding: 10px 13px; }
