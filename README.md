@@ -71,3 +71,10 @@ Because the output in `dist/` is a standard single-page application, it can also
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
+
+
+### Shared video library (metadata only)
+
+The installed PWA and Safari have separate local media storage. Sign in to the same Supabase account on each, open the video library and tap **เชื่อมคลัง** once per browser/app. Saved library names, thumbnails, subtitles and playback positions sync on save, foreground/focus, reconnect and every 20 seconds while visible. Cloud-only entries ask you to select the original file (exact name and byte size); SubStudio saves a local copy so later playback does not require another selection. This may use additional device storage. No video or API keys are uploaded. Existing media stays local. Conflicting edits are preserved until the user explicitly chooses a version. Archived entries are hidden from the shared library, but video copies on other devices are never deleted automatically.
+
+The separately provisioned `public.substudio_library` table requires owner-scoped RLS and authenticated SELECT/INSERT/UPDATE grants. Metadata and playback updates are independent; subtitle changes use revision comparisons. The existing manual project cloud feature remains separate.

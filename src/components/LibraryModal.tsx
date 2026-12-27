@@ -5,6 +5,7 @@ import {
   Captions,
   Check,
   Clock3,
+  Cloud,
   Film,
   HardDrive,
   Library,
@@ -24,10 +25,18 @@ import {
   type StorageSummary,
 } from '../utils/libraryStorage';
 
+import type { LibraryViewItem } from '../services/cloudLibrary';
+
 export interface LibraryModalProps {
   isOpen: boolean;
   onClose: () => void;
-  items: LibraryItem[];
+  items: LibraryViewItem[];
+  cloudStatus?: { signedIn: boolean; enabled: boolean; busy: boolean; error: string; conflictCount: number };
+  onCloudConnect?: () => void;
+  onCloudEnable?: () => void;
+  onCloudRefresh?: () => void;
+  onResolveConflict?: (item: LibraryViewItem, keepLocal: boolean) => Promise<void>;
+  onAttachItem?: (item: LibraryViewItem, file: File) => Promise<void>;
   summary: StorageSummary;
   storageInspection?: LibraryStorageInspection | null;
   inspectingStorage?: boolean;
@@ -39,7 +48,7 @@ export interface LibraryModalProps {
   openingId: string | null;
   deletingId: string | null;
   disabled?: boolean;
-  onOpenItem: (item: LibraryItem) => Promise<void> | void;
+  onOpenItem: (item: LibraryViewItem) => Promise<void> | void;
   onRenameItem: (id: string, nextTitle: string) => Promise<void>;
   onDeleteItem: (id: string) => Promise<void>;
   onInspectStorage?: () => Promise<LibraryStorageInspection>;
@@ -81,6 +90,7 @@ export function LibraryModal(props: LibraryModalProps) {
 function LibraryPage({
   onClose,
   items,
+  cloudStatus, onCloudConnect, onCloudEnable, onCloudRefresh, onAttachItem, onResolveConflict,
   summary,
   storageInspection = null,
   inspectingStorage = false,
@@ -100,6 +110,8 @@ function LibraryPage({
   onPurgeOrphans,
 }: LibraryModalProps) {
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const attachInputRef = useRef<HTMLInputElement>(null);
+  const attachItemRef = useRef<LibraryViewItem | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
@@ -429,7 +441,7 @@ function LibraryPage({
             </button>
             <h2 id="library-title" className="library-page-title">
               <Library size={22} aria-hidden="true" />
-              <span>คลังวิดีโอออฟไลน์</span>
+              <span>คลังวิดีโอ</span>
             </h2>
           </div>
 
@@ -481,6 +493,28 @@ function LibraryPage({
           </div>
         </div>
 
+        {cloudStatus && (
+          <div className="library-summary" style={{ maxWidth: '100%', flex: 'none', minWidth: 0 }}>
+            <div className="library-summary-row">
+              <div className="library-summary-stat" role="status" style={{ flexWrap: 'wrap' }}>
+                <Cloud size={16} />
+                <span>{!cloudStatus.signedIn ? 'เข้าสู่ระบบเพื่อเชื่อมคลัง Safari และแอป'
+                  : !cloudStatus.enabled ? 'อนุญาตซิงก์รายชื่อ ภาพปก คำบรรยาย และเวลา (ไม่ส่งไฟล์วิดีโอ)'
+                  : cloudStatus.busy ? 'กำลังซิงก์คลัง…' : 'ซิงก์คลังอัตโนมัติ · วิดีโออยู่บนอุปกรณ์'}</span>
+              </div>
+              {!cloudStatus.signedIn ? <button className="glass-btn" onClick={onCloudConnect}>เข้าสู่ระบบ</button>
+                : !cloudStatus.enabled ? <button className="glass-btn-primary" onClick={onCloudEnable}>เชื่อมคลัง</button>
+                : <button className="glass-btn" onClick={onCloudRefresh} disabled={cloudStatus.busy}>ซิงก์ตอนนี้</button>}
+            </div>
+            {cloudStatus.error && <p className="error-text" role="alert">{cloudStatus.error}</p>}
+            {cloudStatus.conflictCount > 0 && <p className="error-text" role="alert">มีข้อมูลต่างกัน {cloudStatus.conflictCount} เรื่อง · เก็บทั้งสองเวอร์ชันไว้ ไม่บันทึกทับอัตโนมัติ</p>}
+          </div>
+        )}
+        <input ref={attachInputRef} type="file" hidden accept="video/*,.mp4,.mov,.mkv" onChange={event => {
+          const selected = event.target.files?.[0]; event.target.value = '';
+          const item = attachItemRef.current; attachItemRef.current = null;
+          if (selected && item) void onAttachItem?.(item, selected);
+        }} />
         {(onInspectStorage || onRecoverOrphans || onPurgeOrphans) && (
           <div
             className="library-summary"
@@ -903,7 +937,7 @@ function LibraryPage({
                           className="library-edit-btn"
                           aria-label={`แก้ไขชื่อเรื่อง ${item.title}`}
                           title="แก้ไขชื่อเรื่อง"
-                          disabled={busy}
+                          disabled={busy || item.cloudOnly}
                           onClick={() => startRename(item)}
                         >
                           <Pencil size={15} />
@@ -918,7 +952,9 @@ function LibraryPage({
                         ซับ {item.cueCount} / แปลแล้ว {item.translatedCount}
                       </span>
                       <i aria-hidden="true" />
-                      <span>{item.storageBackend === 'opfs' ? 'OPFS' : 'IDB'}</span>
+                      <span>{item.cloudOnly ? 'คลาวด์ · รอไฟล์' : item.storageBackend === 'opfs' ? 'OPFS' : 'IDB'}</span>
+                      {item.cloudSynced && !item.cloudOnly && <span>☁ ซิงก์แล้ว</span>}
+                      {item.cloudConflict && <span>ข้อมูลขัดแย้ง</span>}
                     </div>
 
                     <div className="library-progress-meta">
@@ -938,10 +974,24 @@ function LibraryPage({
                       )}
                     </div>
 
+                    {item.cloudConflict && onResolveConflict && (
+                      <div className="library-card-actions">
+                        <button className="glass-btn" disabled={busy || cloudStatus?.busy} onClick={async () => {
+                          if (!window.confirm('ใช้คำบรรยายในเครื่องแทนเวอร์ชันบนคลาวด์หรือไม่?')) return;
+                          try { await onResolveConflict(item, true); }
+                          catch (e) { setStatusMessage(e instanceof Error ? e.message : String(e)); }
+                        }}>ใช้เวอร์ชันในเครื่อง</button>
+                        <button className="glass-btn" disabled={busy || cloudStatus?.busy} onClick={async () => {
+                          if (!window.confirm('ใช้คำบรรยายจากคลาวด์แทนเวอร์ชันในเครื่องหรือไม่? ไฟล์วิดีโอจะไม่ถูกลบ')) return;
+                          try { await onResolveConflict(item, false); }
+                          catch (e) { setStatusMessage(e instanceof Error ? e.message : String(e)); }
+                        }}>ใช้เวอร์ชันคลาวด์</button>
+                      </div>
+                    )}
                     <div className="library-card-actions">
                       {isConfirmingDelete ? (
                         <div className="library-confirm-row">
-                          <span className="library-confirm-text">ยืนยันการลบ?</span>
+                          <span className="library-confirm-text">{item.cloudSynced ? 'นำออกจากคลังที่ซิงก์? ไฟล์บนอุปกรณ์อื่นจะไม่ถูกลบ' : 'ยืนยันการลบ?'}</span>
                           <div className="library-confirm-btns">
                             <button
                               type="button"
@@ -977,7 +1027,12 @@ function LibraryPage({
                             type="button"
                             className="glass-btn-primary library-open-btn"
                             disabled={busy}
-                            onClick={() => void onOpenItem(item)}
+                            onClick={() => {
+                              if (item.cloudOnly) {
+                                attachItemRef.current = item;
+                                attachInputRef.current?.click();
+                              } else void onOpenItem(item);
+                            }}
                           >
                             {isOpening ? (
                               <>
@@ -987,7 +1042,7 @@ function LibraryPage({
                             ) : (
                               <>
                                 <Play size={15} fill="currentColor" />
-                                เปิดดู
+                                {item.cloudOnly ? 'เลือกไฟล์ต้นฉบับ' : 'เปิดดู'}
                               </>
                             )}
                           </button>

@@ -2,6 +2,12 @@ import type { SubtitleCue } from '../types';
 
 export type StorageBackend = 'opfs' | 'idb';
 
+export interface LibraryCloudLink {
+  ownerId: string;
+  revision: number;
+  syncedUpdatedAt: number;
+}
+
 export interface LibraryItem {
   id: string;
   title: string;
@@ -21,6 +27,8 @@ export interface LibraryItem {
   createdAt: number;
   updatedAt: number;
   storageBackend: StorageBackend;
+  cloudLink?: LibraryCloudLink;
+  playbackUpdatedAt?: number;
   /** Optional relative OPFS path segments from root when recovered outside default path. */
   opfsPath?: string[];
 }
@@ -45,6 +53,8 @@ export interface SaveLibraryItemInput {
   thumbnailDataUrl?: string;
   lastPosition?: number;
   replaceVideo?: boolean;
+  cloudLink?: LibraryCloudLink;
+  playbackUpdatedAt?: number;
   onProgress?: (progress: SaveLibraryProgress) => void;
 }
 
@@ -1196,7 +1206,9 @@ export async function saveLibraryItem(
       thumbnailDataUrl: nextThumbnail,
       lastPosition: nextPosition,
       lastPlaybackTime: nextPosition,
-      updatedAt: now,
+      updatedAt: Math.max(now, existing.updatedAt + 1),
+      playbackUpdatedAt: typeof input.lastPosition === 'number' && nextPosition !== existingSavedPos
+        ? now : existing.playbackUpdatedAt,
     };
 
     await putItem(updated);
@@ -1276,6 +1288,8 @@ export async function saveLibraryItem(
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
     storageBackend,
+    playbackUpdatedAt: input.playbackUpdatedAt ?? now,
+    ...(input.cloudLink ? { cloudLink: { ...input.cloudLink, syncedUpdatedAt: now } } : {}),
   };
 
   try {
@@ -1289,6 +1303,29 @@ export async function saveLibraryItem(
   }
 
   return item;
+}
+
+export async function updateLibraryCloudMetadata(
+  id: string,
+  update: (current: LibraryItem) => LibraryItem,
+): Promise<LibraryItem | undefined> {
+  return withLibraryDb(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(ITEMS_STORE, 'readwrite');
+    const store = tx.objectStore(ITEMS_STORE);
+    const request = store.get(id);
+    let result: LibraryItem | undefined;
+    request.onsuccess = () => {
+      const current = request.result as LibraryItem | undefined;
+      if (!current) return;
+      try {
+        result = update(current);
+        if (result !== current) store.put(result);
+      } catch (error) { reject(error); tx.abort(); }
+    };
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error('ยกเลิกการซิงก์คลัง'));
+  }));
 }
 
 export async function loadLibraryVideoFile(id: string): Promise<File> {
@@ -1397,6 +1434,7 @@ export async function updateLibraryWatchState(
             ...existing,
             lastPosition: nextTime,
             lastPlaybackTime: nextTime,
+            playbackUpdatedAt: playbackUnchanged ? existing.playbackUpdatedAt : Date.now(),
             ...(nextWatchedAt !== undefined
               ? { lastWatchedAt: nextWatchedAt }
               : {}),

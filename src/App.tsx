@@ -69,6 +69,7 @@ const GlossaryModal = lazy(() => import('./components/GlossaryModal'));
 const SettingsModal = lazy(() => import('./components/SettingsModal'));
 const CloudProjectsModal = lazy(() => import('./components/CloudProjectsModal'));
 import type { CloudProject, CloudProjectRef } from './services/cloudProjects';
+import { useCloudLibrary, type LibraryViewItem } from './services/cloudLibrary';
 import {
   OPENROUTER_MODEL_PRESETS,
   type AppSettings,
@@ -605,6 +606,9 @@ export default function App() {
 
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
+  const cloudLibrary = useCloudLibrary(libraryItems, setLibraryItems);
+  const libraryCloudRefresh = cloudLibrary.refresh;
+  const openedLibraryUpdatedAtRef = useRef<number | undefined>(undefined);
   const [librarySummary, setLibrarySummary] =
     useState<StorageSummary>(EMPTY_STORAGE_SUMMARY);
   const [libraryLoading, setLibraryLoading] = useState(true);
@@ -1065,6 +1069,7 @@ export default function App() {
         const items = await listLibraryItems();
         const summary = await getStorageSummary(items);
         setLibraryItems(items);
+        libraryCloudRefresh();
         setLibrarySummary(summary);
         setLibraryError(null);
         if (includeInspection) {
@@ -1091,7 +1096,7 @@ export default function App() {
         if (includeInspection) setInspectingLibraryStorage(false);
       }
     },
-    [],
+    [libraryCloudRefresh],
   );
 
   const handleInspectLibraryStorage =
@@ -1180,8 +1185,7 @@ export default function App() {
       } else if (
         !options?.resetToStart &&
         last.id === id &&
-        Math.abs(posToSave - last.time) < 0.2 &&
-        now - last.savedAt < 800
+        Math.abs(posToSave - last.time) < 0.2
       ) {
         return;
       }
@@ -1201,10 +1205,11 @@ export default function App() {
                 : item,
             ),
           );
+          if (force) libraryCloudRefresh();
         })
         .catch(() => undefined);
     },
-    [],
+    [libraryCloudRefresh],
   );
 
   persistPlaybackPositionRef.current = persistPlaybackPosition;
@@ -1781,6 +1786,10 @@ export default function App() {
       );
 
       if (existing) {
+        if (openedLibraryUpdatedAtRef.current !== undefined &&
+            existing.cloudLink && existing.updatedAt !== openedLibraryUpdatedAtRef.current &&
+            !window.confirm('คำบรรยายบนคลาวด์มีเวอร์ชันใหม่กว่า ต้องการบันทึกเวอร์ชันที่เปิดอยู่ทับหรือไม่?')) return;
+        openedLibraryUpdatedAtRef.current = existing.updatedAt;
         const updated = await saveLibraryItem({
           id: existing.id,
           cues,
@@ -1788,6 +1797,7 @@ export default function App() {
           thumbnailDataUrl,
           lastPosition: currentPos,
         });
+        openedLibraryUpdatedAtRef.current = updated.updatedAt;
         lastSavedPositionRef.current = {
           id: updated.id,
           time: updated.lastPosition,
@@ -1809,6 +1819,7 @@ export default function App() {
           },
         });
         setActiveLibraryId(saved.id);
+        openedLibraryUpdatedAtRef.current = saved.updatedAt;
         lastSavedPositionRef.current = {
           id: saved.id,
           time: saved.lastPosition,
@@ -1830,8 +1841,9 @@ export default function App() {
   }
 
   async function handleOpenLibraryItem(
-    item: LibraryItem,
+    item: LibraryViewItem,
     autoResumeDraft?: DraftCheckpoint,
+    selectedFile?: File,
   ) {
     if (isProcessing || openingLibraryId || deletingLibraryId) return;
 
@@ -1847,7 +1859,21 @@ export default function App() {
     setOpeningLibraryId(item.id);
     try {
       persistPlaybackPosition(true);
+      if (item.cloudOnly) {
+        if (!selectedFile || selectedFile.name !== item.fileName || selectedFile.size !== item.size) {
+          throw new Error('กรุณาเลือกไฟล์ต้นฉบับชื่อและขนาดตรงกับ ' + item.fileName);
+        }
+        if (item.cloudLink?.ownerId !== cloudLibrary.owner) throw new Error('กรุณาเข้าสู่ระบบบัญชีเดิม');
+        const saved = await saveLibraryItem({
+          id: item.id, title: item.title, file: selectedFile, duration: item.duration, cues: item.cues,
+          thumbnailDataUrl: item.thumbnailDataUrl, lastPosition: item.lastPlaybackTime ?? item.lastPosition,
+          cloudLink: item.cloudLink, playbackUpdatedAt: item.playbackUpdatedAt,
+        });
+        item = saved;
+        await refreshLibrary(false);
+      }
       const loadedFile = await loadLibraryVideoFile(item.id);
+      openedLibraryUpdatedAtRef.current = item.updatedAt;
 
       const watchedAt = Date.now();
       const savedTime =
@@ -1961,7 +1987,9 @@ export default function App() {
     if (deletingLibraryId) return;
     setDeletingLibraryId(id);
     try {
-      await deleteLibraryItem(id);
+      const item = cloudLibrary.items.find(entry => entry.id === id);
+      if (item) await cloudLibrary.archive(item);
+      if (!item?.cloudOnly) await deleteLibraryItem(id);
       if (activeLibraryIdRef.current === id) {
         setActiveLibraryId(null);
         pendingResumeTimeRef.current = null;
@@ -3373,7 +3401,7 @@ export default function App() {
 
         <div className="utilities">
           <button type="button" className="glass-btn library-trigger"
-            aria-label={`คลังวิดีโอ (${libraryItems.length} เรื่อง)`}
+            aria-label={`คลังวิดีโอ (${cloudLibrary.items.length} เรื่อง)`}
             aria-pressed={libraryOpen}
             data-active={libraryOpen}
             title={libraryOpen ? 'กลับไปสตูดิโอ' : 'คลังวิดีโอออฟไลน์'}
@@ -3394,8 +3422,8 @@ export default function App() {
             }}>
             <Library size={18} />
             <span>คลังวิดีโอ</span>
-            <b className="library-badge" data-nonempty={libraryItems.length > 0}>
-              {libraryItems.length}
+            <b className="library-badge" data-nonempty={cloudLibrary.items.length > 0}>
+              {cloudLibrary.items.length}
             </b>
           </button>
           <label className="model-picker control-glass">
@@ -4362,7 +4390,16 @@ export default function App() {
         <LibraryModal
           isOpen={libraryOpen}
           onClose={handleCloseLibrary}
-          items={libraryItems}
+          items={cloudLibrary.items}
+          cloudStatus={cloudLibrary.configured ? {
+            signedIn: !!cloudLibrary.owner, enabled: cloudLibrary.enabled, busy: cloudLibrary.busy,
+            error: cloudLibrary.error, conflictCount: cloudLibrary.conflicts.size,
+          } : undefined}
+          onCloudConnect={() => setCloudOpen(true)}
+          onCloudEnable={cloudLibrary.enable}
+          onCloudRefresh={cloudLibrary.refresh}
+          onResolveConflict={cloudLibrary.resolveConflict}
+          onAttachItem={(item, selectedFile) => handleOpenLibraryItem(item, undefined, selectedFile)}
           summary={librarySummary}
           storageInspection={libraryInspection}
           inspectingStorage={inspectingLibraryStorage}
