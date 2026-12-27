@@ -45,6 +45,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock3,
+  Cloud,
   Copy,
   Cpu,
   Download,
@@ -66,6 +67,8 @@ import SubtitleRow from './components/SubtitleRow';
 
 const GlossaryModal = lazy(() => import('./components/GlossaryModal'));
 const SettingsModal = lazy(() => import('./components/SettingsModal'));
+const CloudProjectsModal = lazy(() => import('./components/CloudProjectsModal'));
+import type { CloudProject, CloudProjectRef } from './services/cloudProjects';
 import {
   OPENROUTER_MODEL_PRESETS,
   type AppSettings,
@@ -579,6 +582,8 @@ export default function App() {
   const playheadRef = useRef<HTMLSpanElement>(null);
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [cloudOpen, setCloudOpen] = useState(false);
+  const [cloudProject, setCloudProject] = useState<CloudProjectRef | null>(null);
 
   const [glossary, setGlossary] = useState<GlossaryStore>(loadGlossaryStore);
   const [glossaryOpen, setGlossaryOpen] = useState(false);
@@ -931,7 +936,7 @@ export default function App() {
   const selectedDuration = Math.max(0, range.end - range.start);
   const canProcess = ready && selectedDuration > 0 && !isProcessing;
 
-  const baseName = file?.name.replace(/\.[^.]+$/, '') || 'substudio';
+  const baseName = file?.name.replace(/\.[^.]+$/, '') || cloudProject?.title.replace(/[\\/:*?"<>|]/g, '_') || 'substudio';
 
   const modelOptions = useMemo(() => {
     if (
@@ -1550,6 +1555,8 @@ export default function App() {
     restoredBatchStates: Record<number, BatchState>;
     txProgress: TranscriptionProgressInfo | null;
   } {
+    // A local draft is a separate workspace; do not overwrite an unrelated cloud project.
+    setCloudProject(null);
     const validDuration = targetDuration && targetDuration > 0 ? targetDuration : duration;
     const restoredCues = draft.cues.map(cue => ({ ...cue }));
     const restoredBatchStates = { ...draft.batchStates };
@@ -1677,6 +1684,24 @@ export default function App() {
       return;
     }
 
+    // Opening a cloud project does not download the video. Reattach the matching local
+    // file without resetting the restored dialogue or trim range.
+    if (cloudProject && !file && (
+      cloudProject.media
+        ? next.name === cloudProject.media.name && next.size === cloudProject.media.size
+        : window.confirm('ใช้วิดีโอนี้กับคำบรรยายของโปรเจกต์คลาวด์ปัจจุบันหรือไม่?')
+    )) {
+      setActiveLibraryId(null);
+      setPendingDraft(null);
+      updateTranscriptionProgress(null);
+      setCloudProject({ ...cloudProject, media: { name: next.name, size: next.size } });
+      replaceVideoSource(next);
+      setPlaying(false);
+      setCurrentTime(0);
+      notify('success', 'นำวิดีโอในอุปกรณ์มาเชื่อมกับคำบรรยายบนคลาวด์แล้ว');
+      return;
+    }
+
     if (
       cues.length > 0 &&
       !window.confirm('เปลี่ยนวิดีโอและล้างคำบรรยายปัจจุบันหรือไม่?')
@@ -1697,6 +1722,7 @@ export default function App() {
     syncTimeDom(0, 0);
     setTab('cues');
     setActiveLibraryId(null);
+    setCloudProject(null);
     setPendingDraft(null);
     updateTranscriptionProgress(null);
     setSpeedMenuOpen(false);
@@ -1811,7 +1837,7 @@ export default function App() {
 
     if (
       !autoResumeDraft &&
-      !activeLibraryId &&
+      (!activeLibraryId || cloudProject) &&
       cues.length > 0 &&
       !window.confirm('เปิดวิดีโอจากคลังและแทนที่คำบรรยายที่ยังไม่บันทึกหรือไม่?')
     ) {
@@ -1868,6 +1894,7 @@ export default function App() {
 
       setTab('cues');
       setActiveLibraryId(item.id);
+      setCloudProject(null);
       setPendingDraft(null);
       updateTranscriptionProgress(null);
       setSpeedMenuOpen(false);
@@ -3277,6 +3304,57 @@ export default function App() {
   const untranslatedCount = Math.max(0, activeCues.length - translatedCount);
   const activeSubOffset = isFullscreen ? subTuner.offsetFullscreen : subTuner.offsetNormal;
 
+  function restoreCloudProject(project: CloudProject): boolean {
+    if (abortRef.current || savingLibrary || openingLibraryId || deletingLibraryId) return false;
+    if ((file || cues.length > 0 || cloudProject) && !window.confirm('เปิดโปรเจกต์จากคลาวด์และแทนที่งานที่กำลังเปิดอยู่หรือไม่? งานบนคลาวด์ที่บันทึกไว้จะไม่ถูกลบ')) return false;
+    const data = project.project_data;
+    const sameMedia = Boolean(file && data.media && file.name === data.media.name && file.size === data.media.size);
+    persistPlaybackPosition(true);
+    intentionalPauseAtRef.current = Date.now();
+    videoRef.current?.pause();
+    previewEndRef.current = null;
+    pendingResumeTimeRef.current = null;
+    if (!sameMedia) {
+      releaseVideoElement(videoRef.current);
+      if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
+      videoUrlRef.current = '';
+      setFile(null);
+      setVideoURL('');
+      setDuration(data.duration);
+      setActiveLibraryId(null);
+      lastSavedPositionRef.current = { id: null, time: -1, savedAt: 0 };
+    } else {
+      try { if (videoRef.current) videoRef.current.currentTime = 0; } catch { /* unseekable video */ }
+    }
+    currentTimeRef.current = 0;
+    lastDisplaySecRef.current = -1;
+    activeCueIdRef.current = undefined;
+    syncTimeDom(0, sameMedia ? duration : data.duration);
+    setCurrentTime(0);
+    setPlaying(false);
+    setTrimmedVideo(null);
+    setPendingDraft(null);
+    updateTranscriptionProgress(null);
+    setRange({ ...data.range });
+    setTranscriptRange(data.transcriptRange ? { ...data.transcriptRange } : null);
+    setCues(data.cues.map(cue => ({ ...cue })));
+    setBatchStates({});
+    setDisplayMode(data.displayMode);
+    setExportMode(data.exportMode);
+    setRelativeTime(data.relativeTime);
+    setSearch('');
+    setPage(0);
+    setShowFiltered(false);
+    setOnlyUntranslated(false);
+    setFollowPlayback(true);
+    setLibraryOpen(false);
+    setTab('cues');
+    setCloudProject({ id: project.id, owner_id: project.owner_id, title: project.title,
+      revision: project.revision, updated_at: project.updated_at, media: data.media });
+    notify('success', sameMedia ? `เปิด "${project.title}" แล้ว` : `เปิด "${project.title}" แล้ว สามารถแก้ไขและส่งออกคำบรรยาย หรือเลือกวิดีโอเดิมเพื่อเล่นต่อ`);
+    return true;
+  }
+
   return (
     <div className="studio">
       <header className="topbar primary-glass" data-processing={isProcessing}>
@@ -3329,6 +3407,13 @@ export default function App() {
               {modelOptions.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
             </select>
           </label>
+          <button type="button" className="glass-btn circle cloud-trigger" aria-label="โปรเจกต์บนคลาวด์"
+            title={cloudProject ? `คลาวด์: ${cloudProject.title}` : 'โปรเจกต์บนคลาวด์'}
+            disabled={isProcessing || savingLibrary || Boolean(openingLibraryId || deletingLibraryId)}
+            onClick={() => { intentionalPauseAtRef.current = Date.now(); videoRef.current?.pause(); setCloudOpen(true); }}>
+            <Cloud size={20} />
+            {cloudProject && <i className="cloud-linked-dot" aria-hidden="true" />}
+          </button>
           <button type="button" className="glass-btn circle" aria-label="Release RAM"
             title="Release RAM" disabled={isProcessing} onClick={releaseMemory}>
             <Cpu size={20} />
@@ -3599,8 +3684,8 @@ export default function App() {
                   onClick={() => fileRef.current?.click()} aria-label="นำเข้าวิดีโอ">
                   <FilmLight />
                   <span className="upload-emblem"><Upload size={32} strokeWidth={1.75} /></span>
-                  <strong>{dragging ? 'ปล่อยไฟล์เพื่อเปิด' : 'นำเข้าวิดีโอ'}</strong>
-                  <span>ลากไฟล์มาวางที่นี่ หรือแตะเพื่อเลือก</span>
+                  <strong>{dragging ? 'ปล่อยไฟล์เพื่อเปิด' : cloudProject ? 'เชื่อมวิดีโอต้นฉบับ' : 'นำเข้าวิดีโอ'}</strong>
+                  <span>{cloudProject?.media ? `เลือก ${cloudProject.media.name}` : 'ลากไฟล์มาวางที่นี่ หรือแตะเพื่อเลือก'}</span>
                   <small>MP4 <i /> MOV <i /> MKV</small>
                 </button>
               )}
@@ -4300,7 +4385,7 @@ export default function App() {
 
       <Suspense
         fallback={
-          glossaryOpen || settingsOpen ? (
+          glossaryOpen || settingsOpen || cloudOpen ? (
             <div className="toast-anchor" role="status" aria-live="polite">
               <div className="toast primary-glass">
                 <Loader2 size={18} className="spin" aria-hidden="true" />
@@ -4310,6 +4395,20 @@ export default function App() {
           ) : null
         }
       >
+        {cloudOpen && (
+          <CloudProjectsModal
+            active={cloudProject}
+            snapshot={file || cues.length > 0 || cloudProject ? {
+              version: 1,
+              media: file ? { name: file.name, size: file.size } : cloudProject?.media ?? null,
+              duration: Math.max(0, duration), range, transcriptRange, cues,
+              displayMode, exportMode, relativeTime,
+            } : null}
+            onSaved={setCloudProject}
+            onRestore={restoreCloudProject}
+            onClose={() => setCloudOpen(false)}
+          />
+        )}
         {glossaryOpen && (
           <GlossaryModal
             isOpen={glossaryOpen}

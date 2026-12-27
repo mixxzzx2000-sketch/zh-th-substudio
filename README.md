@@ -1,6 +1,8 @@
 # ZH→TH SubStudio
 
-**Live App:** [zh-th-substudio.mixxzzx2000.workers.dev](https://zh-th-substudio.mixxzzx2000.workers.dev)
+**Live App (Vercel):** [zh-th-substudio.vercel.app](https://zh-th-substudio.vercel.app)
+
+**Existing Cloudflare App:** [zh-th-substudio.mixxzzx2000.workers.dev](https://zh-th-substudio.mixxzzx2000.workers.dev)
 
 A browser-based PWA for Chinese-to-Thai subtitle transcription, translation, editing, and lossless video clipping. Designed for smooth performance on iPadOS, mobile, and desktop browsers—with no Python installation and no video uploads to any cloud server.
 
@@ -11,31 +13,39 @@ A browser-based PWA for Chinese-to-Thai subtitle transcription, translation, edi
 - **Per-Chunk Transcription & Auto-Resume:** Transcribes Chinese audio in chunks with automatic IndexedDB draft checkpoints, allowing you to resume interrupted jobs and seamlessly fall back across models or comma-separated keys on rate limits.
 - **Context-Aware Thai Translation & Custom Glossary:** Translates subtitles in batches via OpenRouter with customizable tone presets, system prompts, and reusable character/term glossaries to keep names and pronouns consistent across episodes.
 - **Built-In Cinema Player & Live Subtitle Tuner:** Custom touch-friendly player with fullscreen support, `±10s` seek, playback speed controls, real-time subtitle offset/size/background tuning, and `.srt` import/export (Thai, Chinese, or bilingual).
-- **BYOK & Privacy-First:** Bring your own **Groq** (Whisper transcription) and **OpenRouter** (LLM translation) API keys. Keys, drafts, glossaries, and videos stay locally in your browser—only extracted audio chunks and subtitle text are sent to your chosen API providers.
+- **BYOK & Privacy-First:** Bring your own **Groq** (Whisper transcription) and **OpenRouter** (LLM translation) API keys. Keys, local drafts, glossaries, and videos stay in your browser. Extracted audio and subtitle text are sent to your chosen AI providers for processing.
+- **Optional Cloud Projects:** Sign in with your existing Supabase email/password to explicitly save, sync, or restore subtitle projects across devices. The cloud stores only project metadata, media name/size, trim ranges, display/export preferences, and subtitle cues. The video itself and API keys are not uploaded. Revision checks prevent one device from silently overwriting a newer cloud version.
 
 ## Tech Stack
 
 - **Frontend:** React 18, TypeScript, Vite 5, Tailwind CSS, Lucide Icons
 - **Media & Storage:** Custom streaming MP4 audio extractor, `@ffmpeg/ffmpeg` (`ffmpeg.wasm`), OPFS + Web Workers, IndexedDB, Screen Wake Lock API
 - **AI Providers (BYOK):** Groq Audio API (`whisper-large-v3-turbo` / `whisper-large-v3`), OpenRouter Chat Completions API
-- **Hosting:** Cloudflare Workers Static Assets (`wrangler.jsonc`)
+- **Cloud projects:** Supabase Auth and Postgres with owner-only RLS
+- **Hosting:** Vercel or Cloudflare Workers Static Assets (`wrangler.jsonc`)
 
 ## Getting Started
 
 ### Prerequisites
 
-- Node.js 20+ (see `.nvmrc`)
+- Node.js 22+ (see `.nvmrc`)
 
 ### Local Development
 
 ```bash
 git clone https://github.com/mixxzzx2000-sketch/zh-th-substudio.git
 cd zh-th-substudio
-npm install
+npm ci
 npm run dev
 ```
 
 Open the local URL printed by Vite, then open **Settings** in the app to enter your Groq and OpenRouter API keys.
+
+### Optional cloud projects
+
+For a cloud-enabled local build, copy `.env.example` to `.env.local` and set the Supabase project URL and **publishable** key. Never use a service-role or secret key in Vite. The app expects the `public.substudio_projects` table with `id`, `owner_id`, `title`, `project_data`, `revision`, `created_at`, and `updated_at` columns, authenticated SELECT/INSERT/UPDATE grants, and owner-only RLS policies. The table is provisioned manually in the Supabase SQL Editor; the app never changes schema or deletes cloud projects.
+
+Open the cloud button in the top bar, sign in, and save the active workspace. On a second device, sign in to the same account, open the saved project, and reselect the original video (matching file name and size) if playback is needed. Editing and SRT export work without the video. Sync is explicit rather than automatic. Local browser storage is origin-specific; the existing Cloudflare and Vercel sites do not share device-local video libraries or API-key settings.
 
 ### Production Build
 
@@ -46,6 +56,8 @@ npm run build
 The static bundle is generated in `dist/`.
 
 ## Deployment
+
+The Vercel project is linked to GitHub `main`, with the Vite framework, Node.js 22, `npm run build`, and `dist` output. Configure `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` in its own Environment Variables if enabling cloud projects. Without those variables, the local workspace remains usable.
 
 This project is pre-configured for **Cloudflare Workers Static Assets** via `wrangler.jsonc`:
 

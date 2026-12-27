@@ -3637,3 +3637,46 @@ select.glass-input {
   font-size: calc(clamp(13px, 1.6vw, 17px) * var(--sub-scale, 1)) !important;
   line-height: 1.38 !important;
 }
+
+/* Cloud projects use the existing inset Liquid Glass sheet. */
+.cloud-linked-dot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #71e8cd;
+  box-shadow: 0 0 7px rgba(91, 233, 202, 0.7);
+}
+.cloud-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.cloud-group { padding-block: 9px 15px; }
+.cloud-group > .subtext { padding-block: 10px; line-height: 1.6; }
+.cloud-group > button { margin: 12px 0 3px; width: 100%; }
+.cloud-feedback { padding: 13px 14px; margin-bottom: 14px; border-radius: 14px; background: rgba(140, 181, 238, 0.075); overflow-wrap: anywhere; }
+.cloud-success { color: #89e7ce; }
+.cloud-account, .cloud-row, .cloud-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.cloud-account { min-height: 56px; }
+.cloud-account > div, .cloud-row > div { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.cloud-account h3 { min-height: 0; }
+.cloud-account small, .cloud-row small { color: var(--quiet); font-size: 12px; }
+.cloud-row { padding-block: 13px; }
+.cloud-row strong { font-weight: 590; }
+.cloud-account button, .cloud-row button { flex-shrink: 0; }
+.cloud-actions { justify-content: flex-start; flex-wrap: wrap; padding-block: 14px 2px; }
+.cloud-actions .glass-btn-primary { flex: 1; }
+.cloud-pages { justify-content: space-between; }
+.cloud-list .error-text { padding: 10px 0; overflow-wrap: anywhere; }
+.drop-target > span:not(.upload-emblem) { max-width: 92%; overflow-wrap: anywhere; }
+@media (max-width: 620px) {
+  .topbar { flex-wrap: wrap; justify-content: center; border-radius: 24px; }
+  .topbar .utilities { width: 100%; justify-content: center; }
+  .topbar .model-picker { width: 44px; padding-inline: 0; flex: none; }
+  .topbar .model-picker span, .topbar .model-picker svg:last-of-type { display: none; }
+  .cloud-account { flex-wrap: wrap; }
+  .cloud-actions > button { flex: 1; }
+}
