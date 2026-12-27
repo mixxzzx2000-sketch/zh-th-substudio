@@ -604,6 +604,8 @@ export default function App() {
     [],
   );
 
+  const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
+  const panelLabel = inspectorCollapsed ? "เปิดแผงคำบรรยาย" : "ย่อแผงคำบรรยาย";
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
   const cloudLibrary = useCloudLibrary(libraryItems, setLibraryItems);
@@ -3442,6 +3444,24 @@ export default function App() {
             <Cloud size={20} />
             {cloudProject && <i className="cloud-linked-dot" aria-hidden="true" />}
           </button>
+          {!libraryOpen && (
+            <div className="hidden min-[960px]:block">
+              <button type="button" className="glass-btn circle"
+                aria-label={panelLabel} title={panelLabel}
+                aria-expanded={!inspectorCollapsed} aria-controls="subtitle-inspector"
+                onClick={() => {
+                  setFiltersOpen(false);
+                  setInspectorCollapsed(value => !value);
+                }}>
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                  strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect x="2" y="4" width="20" height="16" rx="4" />
+                  <path d="M15.5 4v16" />
+                  <path d={inspectorCollapsed ? "M10.5 9l-3 3 3 3" : "M7.5 9l3 3-3 3"} />
+                </svg>
+              </button>
+            </div>
+          )}
           <button type="button" className="glass-btn circle" aria-label="Release RAM"
             title="Release RAM" disabled={isProcessing} onClick={releaseMemory}>
             <Cpu size={20} />
@@ -3557,7 +3577,7 @@ export default function App() {
         </section>
       )}
       <main className="workspace grid grid-cols-1 lg:grid-cols-12">
-        <div className="stage lg:col-span-7">
+        <div className="stage lg:col-span-7" style={inspectorCollapsed ? { gridColumn: "1 / -1" } : undefined}>
           <section ref={cinemaPlayerRef}
             className={
               isFullscreen
@@ -4150,7 +4170,7 @@ export default function App() {
           </section>
         </div>
 
-        <aside className="inspector-frame lg:col-span-5" aria-label="จัดการคำบรรยาย">
+        <aside id="subtitle-inspector" className={`inspector-frame lg:col-span-5${inspectorCollapsed ? " min-[960px]:!hidden" : ""}`} aria-label="จัดการคำบรรยาย">
           <div className="inspector glass-panel enter" data-processing={isProcessing}>
             <SegmentedControl<Tab> label="เครื่องมือคำบรรยาย" options={tabs} value={tab}
               onChange={next => {
