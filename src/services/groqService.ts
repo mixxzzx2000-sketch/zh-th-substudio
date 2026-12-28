@@ -231,10 +231,25 @@ function reconcile(primary: SubtitleCue[], review: SubtitleCue[], settings: AppS
   const original = applyHallucinationFilter(primary, settings);
   const active = original.filter(c => !c.filteredOut);
   const length = (c: SubtitleCue) => c.end - c.start;
-  for (const line of applyHallucinationFilter(review, settings)) {
-    if (line.filteredOut || !line.zh.trim()) continue;
+  const checked = applyHallucinationFilter(review, settings).filter(c => !c.filteredOut);
+  // A loose first-pass timestamp can mask several shorter, independent lines.
+  // Narrow it only when the second pass also locates the original words.
+  for (const prior of active) {
+    if (length(prior) < 2) continue;
+    const inside = checked.filter(c => c.start >= prior.start - 0.2 && c.end <= prior.end + 0.2);
+    const key = normalizeSubtitleText(prior.zh);
+    const match = inside.find(c => normalizeSubtitleText(c.zh) === key && length(c) < length(prior) * 0.65);
+    if (!match || !inside.some(c => (c.end <= match.start || c.start >= match.end) &&
+        normalizeSubtitleText(c.zh) !== key)) continue;
+    prior.start = Math.max(prior.start, match.start);
+    prior.end = Math.min(prior.end, match.end);
+  }
+  for (const line of checked) {
+    if (!line.zh.trim()) continue;
     const overlap = (c: SubtitleCue) => Math.min(line.end, c.end) - Math.max(line.start, c.start);
     const hits = active.filter(c => overlap(c) > 0);
+    if (hits.some(c => normalizeSubtitleText(c.zh) === normalizeSubtitleText(line.zh)
+        && overlap(c) >= 0.25 * Math.min(length(c), length(line)))) continue;
     const shared = hits.filter(c => overlap(c) >= Math.min(length(line), length(c)) * 0.45);
     if (shared.length === 1) {
       const prior = shared[0];
@@ -317,6 +332,7 @@ async function reviewAudio(chunk: AudioChunk, offset: number, seconds: number) {
   header.setUint32(36, 0x64617461);
   header.setUint32(40, pcm.byteLength, true);
   return {
+    peaks,
     blob: new Blob([header.buffer, pcm.buffer], { type: 'audio/wav' }),
     audible(from: number, to: number) {
       const first = Math.max(0, Math.floor(from * rate / block) - 1);
@@ -601,7 +617,37 @@ export async function transcribeAudioChunks(
       }
       cue.end = Math.min(cue.start + 0.8, next?.start ?? chunk.offsetSeconds + chunk.durationSeconds);
     }
+    const requestReview = async (
+      audio: NonNullable<Awaited<ReturnType<typeof reviewAudio>>>,
+      offset: number, duration: number, filename: string,
+    ): Promise<SubtitleCue[]> => {
+      const body = buildTranscriptionFormData({ ...chunk, blob: audio.blob, filename }, usedModel, '', language);
+      const retry = await fetch(GROQ_ENDPOINT, {
+        method: 'POST', body, signal,
+        headers: { Authorization: `Bearer ${apiKeys[activeKeyIndex]}` },
+      });
+      if (!retry.ok) {
+        // Don't keep charging a failed request against the same exhausted account.
+        if ([401, 403, 429].includes(retry.status)) reviewAvailable = false;
+        throw new Error('Review unavailable');
+      }
+      const result = await retry.json() as GroqTranscriptionResponse;
+      const lines: SubtitleCue[] = [];
+      for (const line of result.segments ?? []) {
+        if (!line || typeof line.text !== 'string' || !line.text.trim() ||
+            !isFiniteNumber(line.start) || !isFiniteNumber(line.end)) continue;
+        const start = Math.max(0, line.start - 0.5);
+        const end = Math.min(duration, line.end - 0.5 + (line.end === line.start ? 0.6 : 0));
+        if (end <= start || !audio.audible(start, end)) continue;
+        lines.push({ id: 0, zh: line.text.trim(), th: '',
+          start: chunk.offsetSeconds + offset + start, end: chunk.offsetSeconds + offset + end,
+          noSpeechProb: line.no_speech_prob, avgLogprob: line.avg_logprob });
+      }
+      return lines;
+    };
     const review: SubtitleCue[] = [];
+    const edges: SubtitleCue[] = [];
+    const activity = new Uint8Array(Math.ceil(chunk.durationSeconds * 10));
     const windowCount = Math.max(1, Math.ceil(chunk.durationSeconds / 24));
     const stride = chunk.durationSeconds / windowCount;
     for (let w = 0; w < windowCount && reviewAvailable; w++) {
@@ -614,41 +660,67 @@ export async function transcribeAudioChunks(
         const audio = await reviewAudio(chunk, offset, duration);
         throwIfAborted(signal);
         if (!audio) continue;
+        audio.peaks.forEach((peak, i) => {
+          const frame = Math.round(offset * 10) + i;
+          if (peak > 64 && frame < activity.length) activity[frame] = 1;
+        });
         onProgress?.({ stage: 'transcribing',
           percent: Math.floor(100 * (index + (w + 1) / (windowCount + 1)) / chunks.length),
           message: `ตรวจเสียงรอบสอง · ส่วนที่ ${chunkLabel} · ช่วง ${w + 1}/${windowCount}` });
-        const body = buildTranscriptionFormData(
-          { ...chunk, blob: audio.blob, filename: 'review.wav' }, usedModel, '', language,
-        );
-        const retry = await fetch(GROQ_ENDPOINT, {
-          method: 'POST', body, signal,
-          headers: { Authorization: `Bearer ${apiKeys[activeKeyIndex]}` },
-        });
-        if (!retry.ok) throw new Error('Review unavailable');
-        const result = await retry.json() as GroqTranscriptionResponse;
-        for (const line of result.segments ?? []) {
-          if (!line || typeof line.text !== 'string' || !line.text.trim() ||
-              !isFiniteNumber(line.start) || !isFiniteNumber(line.end)) continue;
-          // Remove leading silence. Assign each midpoint to exactly one window.
-          const start = Math.max(offset, offset + line.start - 0.5);
-          const end = Math.min(offset + duration, offset + line.end - 0.5);
-          const middle = (start + end) / 2;
-          if (end <= start || middle < left || middle >= right) continue;
-          if (!audio.audible(start - offset, end - offset)) continue;
-          review.push({
-            id: 0, zh: line.text.trim(), th: '',
-            start: chunk.offsetSeconds + start, end: chunk.offsetSeconds + end,
-            noSpeechProb: line.no_speech_prob, avgLogprob: line.avg_logprob,
-          });
+        const lines = await requestReview(audio, offset, duration, 'review.wav');
+        for (const line of lines) {
+          const middle = (line.start + line.end) / 2 - chunk.offsetSeconds;
+          (middle < left || middle >= right ? edges : review).push(line);
         }
       } catch {
         throwIfAborted(signal);
-        reviewAvailable = false;
         options?.onReviewIncomplete?.();
       }
     }
     throwIfAborted(signal);
+    // Keep a boundary line if neither neighbouring window supplied a central copy.
+    for (const edge of edges) {
+      if (review.some(c => c.start < edge.end && edge.start < c.end &&
+          normalizeSubtitleText(c.zh) === normalizeSubtitleText(edge.zh))) continue;
+      review.push(edge);
+    }
+    review.sort((a, b) => a.start - b.start);
     chunkRawCues = reconcile(chunkRawCues, review, settings);
+    // Recheck actual uncovered sound rather than repeatedly sending the same window.
+    const available = applyHallucinationFilter(chunkRawCues, settings).filter(c => !c.filteredOut);
+    const holes: { start: number; end: number; score: number }[] = [];
+    let cursor = 0;
+    for (const cue of [...available, { start: chunk.offsetSeconds + chunk.durationSeconds,
+        end: chunk.offsetSeconds + chunk.durationSeconds }]) {
+      const stop = cue.start - chunk.offsetSeconds;
+      if (stop - cursor >= 0.9) {
+        for (let pos = cursor; pos < stop; pos += 12) {
+          const until = Math.min(stop, pos + 12);
+          const frames = activity.subarray(Math.ceil(pos * 10) + 1, Math.max(0, Math.floor(until * 10) - 1));
+          const score = frames.reduce((n, value) => n + value, 0);
+          if (score >= 3) holes.push({ start: pos, end: until, score });
+        }
+      }
+      cursor = Math.max(cursor, cue.end - chunk.offsetSeconds);
+    }
+    const recovered: SubtitleCue[] = [];
+    for (const hole of holes.sort((a, b) => b.score - a.score).slice(0, 3)) {
+      if (!reviewAvailable) break;
+      throwIfAborted(signal);
+      try {
+        const audio = await reviewAudio(chunk, hole.start, hole.end - hole.start);
+        throwIfAborted(signal);
+        if (!audio) continue;
+        onProgress?.({ stage: 'transcribing', percent: Math.floor(100 * (index + 0.99) / chunks.length),
+          message: `ตรวจเสียงที่ยังไม่มีซับ · วินาทีที่ ${Math.floor(chunk.offsetSeconds + hole.start)}` });
+        recovered.push(...await requestReview(audio, hole.start, hole.end - hole.start, 'missing.wav'));
+      } catch {
+        throwIfAborted(signal);
+        options?.onReviewIncomplete?.();
+      }
+    }
+    throwIfAborted(signal);
+    if (recovered.length) chunkRawCues = reconcile(chunkRawCues, recovered, settings);
     if (!chunkRawCues.length && typeof data.text === 'string' && data.text.trim()) {
       const duration =
         isFiniteNumber(data.duration) && data.duration > 0
