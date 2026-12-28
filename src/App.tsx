@@ -512,7 +512,18 @@ function TrimTimeline({
 }) {
   const railRef = useRef<HTMLDivElement>(null);
   const drag = useRef<{ id: number; part: DragPart; origin: number; width: number } | null>(null);
-  const fraction = (time: number) => duration > 0 ? time / duration : 0;
+  const pendingFrame = useRef<number | null>(null);
+  const latestTime = useRef<number | null>(null);
+  const fraction = (time: number) => duration > 0 ? Math.max(0, Math.min(1, time / duration)) : 0;
+
+  function cancelDrag() {
+    if (pendingFrame.current !== null) cancelAnimationFrame(pendingFrame.current);
+    pendingFrame.current = null;
+    latestTime.current = null;
+    drag.current = null;
+  }
+
+  useEffect(() => cancelDrag, [duration, disabled]);
   const start = fraction(range.start);
   const end = duration ? fraction(range.end) : 1;
 
@@ -526,14 +537,36 @@ function TrimTimeline({
     const point = drag.current;
     if (!point || event.pointerId !== point.id) return;
     const ratio = Math.min(1, Math.max(0, (event.clientX - point.origin) / point.width));
-    setTime(point.part, ratio === 1 ? duration : Math.round(ratio * duration * 100) / 100);
+    latestTime.current = ratio === 1 ? duration : Math.round(ratio * duration * 100) / 100;
+    if (pendingFrame.current === null) {
+      pendingFrame.current = requestAnimationFrame(() => {
+        pendingFrame.current = null;
+        if (drag.current === point && latestTime.current !== null) {
+          setTime(point.part, latestTime.current);
+          latestTime.current = null;
+        }
+      });
+    }
+  }
+
+  function finish(event: PointerEvent<HTMLDivElement>) {
+    const point = drag.current;
+    if (!point || event.pointerId !== point.id) return;
+    const time = latestTime.current;
+    cancelDrag();
+    if (time !== null) setTime(point.part, time);
   }
 
   function begin(event: PointerEvent<HTMLDivElement>) {
     if (disabled || !event.isPrimary || event.button !== 0 || !railRef.current) return;
     const rail = railRef.current.getBoundingClientRect();
     const target = (event.target as HTMLElement).closest<HTMLElement>('[data-part]');
-    const part = (target?.dataset.part ?? 'playhead') as DragPart;
+    if (!rail.width) return;
+    let part = (target?.dataset.part ?? 'playhead') as DragPart;
+    // When handles touch, keep both edges reachable.
+    if (target && (end - start) * rail.width < 44) {
+      part = event.clientX < rail.left + (start + end) * rail.width / 2 ? 'start' : 'end';
+    }
     const origin = part === 'playhead' ? rail.left : event.clientX - fraction(range[part]) * rail.width;
     drag.current = { id: event.pointerId, origin, part, width: rail.width };
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -558,14 +591,13 @@ function TrimTimeline({
   return (
     <div className="timeline" data-disabled={disabled} data-empty={!duration}
       onPointerDown={begin} onPointerMove={move}
-      onPointerUp={() => { drag.current = null; }}
-      onPointerCancel={() => { drag.current = null; }}
+      onPointerUp={finish} onPointerCancel={cancelDrag}
       onLostPointerCapture={event => {
-        if (event.target === event.currentTarget) drag.current = null;
+        if (event.target === event.currentTarget && drag.current?.id === event.pointerId) cancelDrag();
       }}>
       <div className="timeline-rail" ref={railRef}>
         <span className="trim-band" style={{
-          transform: `translateX(${start * 100}%) scaleX(${end - start})`,
+          left: `${start * 100}%`, right: `${(1 - end) * 100}%`,
         }} />
         <span className="ruler" />
         <span ref={playheadRef} role="slider" aria-label="ตำแหน่งเล่นวิดีโอ"
@@ -573,21 +605,20 @@ function TrimTimeline({
           aria-valuenow={videoRef.current?.currentTime || 0}
           className="playhead" tabIndex={disabled ? -1 : 0}
           onKeyDown={event => step(event, 'playhead')} />
-        {(['start', 'end'] as const).map(part => (
-          <span className="marker" key={part}
-            style={{ transform: `translateX(${(part === 'start' ? start : end) * 100}%)` }}>
-            <span data-part={part} role="slider" aria-disabled={disabled}
-              aria-label={part === 'start' ? 'จุดเริ่มต้น' : 'จุดสิ้นสุด'}
-              aria-valuemin={part === 'start' ? 0 : Math.min(range.start + 0.1, duration)}
-              aria-valuemax={part === 'end' ? duration : Math.max(0, range.end - 0.1)}
-              aria-valuenow={range[part]} aria-valuetext={editableTime(range[part])}
-              onKeyDown={event => step(event, part)}
-              tabIndex={disabled ? -1 : 0} className="trim-handle">
-              <i />
-            </span>
-          </span>
-        ))}
       </div>
+      {(['start', 'end'] as const).map(part => {
+        const position = part === 'start' ? start : end;
+        return (
+          <span key={part} data-part={part}
+            style={{ left: `calc(${position * 100}% - ${position * 44}px)` }} role="slider" aria-disabled={disabled}
+            aria-label={part === 'start' ? 'จุดเริ่มต้น' : 'จุดสิ้นสุด'}
+            aria-valuemin={part === 'start' ? 0 : Math.min(range.start + 0.1, duration)}
+            aria-valuemax={part === 'end' ? duration : Math.max(0, range.end - 0.1)}
+            aria-valuenow={range[part]} aria-valuetext={editableTime(range[part])}
+            onKeyDown={event => step(event, part)}
+            tabIndex={disabled ? -1 : 0} className="trim-handle" />
+        );
+      })}
     </div>
   );
 }
@@ -753,7 +784,7 @@ export default function App() {
     const ratio = safeDur > 0 ? Math.min(1, Math.max(0, clamped / safeDur)) : 0;
 
     if (playheadRef.current) {
-      playheadRef.current.style.transform = `translateX(${ratio * 100}%)`;
+      playheadRef.current.style.left = `${ratio * 100}%`;
     }
     if (scrubberRef.current) {
       scrubberRef.current.value = String(clamped);
@@ -1756,7 +1787,6 @@ export default function App() {
     pendingResumeTimeRef.current = null;
     lastSavedPositionRef.current = { id: null, time: -1, savedAt: 0 };
 
-    if (playheadRef.current) playheadRef.current.style.transform = 'translateX(0%)';
     currentTimeRef.current = 0;
     lastDisplaySecRef.current = 0;
     syncTimeDom(0, 0);
@@ -1944,14 +1974,6 @@ export default function App() {
           ),
         ),
       );
-
-      if (playheadRef.current) {
-        const ratio =
-          item.duration > 0
-            ? Math.min(1, Math.max(0, initialDisplayTime / item.duration))
-            : 0;
-        playheadRef.current.style.transform = `translateX(${ratio * 100}%)`;
-      }
 
       setTab('cues');
       setActiveLibraryId(item.id);
@@ -2405,6 +2427,7 @@ export default function App() {
           };
 
     previewEndRef.current = null;
+    if (next.start === range.start && next.end === range.end) return;
     setRange(next);
     setTrimmedVideo(null);
   }
