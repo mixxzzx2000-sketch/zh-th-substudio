@@ -223,30 +223,79 @@ function buildTranscriptionFormData(
   return formData;
 }
 
-// Both extractors produce 16 kHz mono audio. Decode only a bounded prefix.
-async function openingAudio(chunk: AudioChunk, seconds: number) {
+interface Gap { start: number; end: number }
+
+async function uncoveredWindows(chunk: AudioChunk, cues: SubtitleCue[]) {
+  const windows: Gap[][] = [];
+  let cursor = 0;
+  async function addUntil(stop: number) {
+    if (stop - cursor < 0.8) return;
+    while (cursor < stop - 0.001) {
+      const remaining = stop - cursor;
+      let end = remaining <= 28 ? stop : cursor + (remaining < 32 ? remaining / 2 : 28);
+      if (end < stop && chunk.blob.type === 'audio/wav') {
+        // Prefer a quiet 200 ms pause within four seconds before the split.
+        const byteEnd = 44 + Math.round(end * 16000) * 2;
+        const samples = new Int16Array(await chunk.blob.slice(byteEnd - 128000, byteEnd).arrayBuffer());
+        let best = Infinity;
+        let cut = end;
+        for (let i = 0; i + 3200 <= samples.length; i += 1600) {
+          let energy = 0;
+          for (let j = i; j < i + 3200; j++) energy += samples[j] ** 2;
+          if (energy <= best) {
+            best = energy;
+            cut = end - 4 + (i + 1600) / 16000;
+          }
+        }
+        end = cut;
+      }
+      const last = windows[windows.length - 1];
+      const gap = { start: cursor, end };
+      if (last && end - last[0].start <= 28) last.push(gap);
+      else windows.push([gap]);
+      cursor = end;
+    }
+  }
+  for (const cue of cues) {
+    if (cue.filteredOut || !cue.zh.trim()) continue;
+    await addUntil(cue.start - chunk.offsetSeconds);
+    cursor = Math.max(cursor, cue.end - chunk.offsetSeconds);
+  }
+  await addUntil(chunk.durationSeconds);
+  return windows;
+}
+
+// Keep the original timeline between gaps so the recognizer has context.
+async function gapAudio(chunk: AudioChunk, offset: number, seconds: number, gaps: Gap[]) {
   const rate = 16000;
   const count = Math.floor(seconds * rate);
   const pad = rate / 2;
   const pcm = new Int16Array(count + pad * 2);
   if (chunk.blob.type === 'audio/wav') {
-    const bytes = await chunk.blob.slice(44, 44 + count * 2).arrayBuffer();
+    const bytes = await chunk.blob.slice(44 + Math.round(offset * rate) * 2, 44 + (Math.round(offset * rate) + count) * 2).arrayBuffer();
     pcm.set(new Int16Array(bytes), pad);
   } else if (chunk.blob.type === 'audio/mpeg' && typeof OfflineAudioContext !== 'undefined') {
     const ctx = new OfflineAudioContext(1, 1, rate);
-    const decoded = await ctx.decodeAudioData(await chunk.blob.slice(0, 160000).arrayBuffer());
-    const channel = decoded.getChannelData(0);
+    // FFmpeg fallback emits 32 kbps CBR MP3. Include preroll for frame sync.
+    const from = Math.max(0, Math.floor(offset) - 1);
+    const decoded = await ctx.decodeAudioData(await chunk.blob.slice(from * 4000, (from + 32) * 4000).arrayBuffer());
+    const channel = decoded.getChannelData(0).subarray(Math.round((offset - from) * rate));
     for (let i = 0; i < Math.min(count, channel.length); i++) {
       pcm[i + pad] = Math.round(Math.max(-1, Math.min(1, channel[i])) * 32767);
     }
   } else return;
   let peak = 0;
-  let audible = 0;
-  for (const value of pcm) {
-    peak = Math.max(peak, Math.abs(value));
-    if (Math.abs(value) > 100) audible++;
-  }
-  if (audible < 400) return;
+  for (const value of pcm) peak = Math.max(peak, Math.abs(value));
+  const audible = gaps.filter(gap => {
+    const begin = pad + Math.round((gap.start - offset) * rate);
+    const end = pad + Math.round((gap.end - offset) * rate);
+    let hits = 0;
+    for (let i = begin; i < end; i++) {
+      if (Math.abs(pcm[i]) > 100 && ++hits >= 400) return true;
+    }
+    return false;
+  });
+  if (!audible.length) return;
   const gain = Math.min(6, 28000 / peak);
   if (gain > 1) for (let i = 0; i < pcm.length; i++) pcm[i] = Math.round(pcm[i] * gain);
   const header = new DataView(new ArrayBuffer(44));
@@ -263,7 +312,7 @@ async function openingAudio(chunk: AudioChunk, seconds: number) {
   header.setUint16(34, 16, true);
   header.setUint32(36, 0x64617461);
   header.setUint32(40, pcm.byteLength, true);
-  return new Blob([header.buffer, pcm.buffer], { type: 'audio/wav' });
+  return { blob: new Blob([header.buffer, pcm.buffer], { type: 'audio/wav' }), audible };
 }
 
 export function applyHallucinationFilter(
@@ -363,6 +412,7 @@ export async function transcribeAudioChunks(
   const rawCues: SubtitleCue[] = [];
   let nextId = options?.startingCueId ?? 1;
   let completedInRun = 0;
+  let retriesLeft = 3;
 
   for (let index = 0; index < chunks.length; index++) {
     throwIfAborted(signal);
@@ -556,51 +606,57 @@ export async function transcribeAudioChunks(
 
     }
 
-    // Only retry the leading gap of a fresh run. Never replace original lines.
-    if (index === 0 && displayOffset === 0 && apiKeys[activeKeyIndex]) {
-      const first = applyHallucinationFilter(chunkRawCues, settings).find(c => !c.filteredOut);
-      const gap = Math.min(28, first ? first.start - chunk.offsetSeconds : chunk.durationSeconds);
-      if (gap >= 1.2) {
-        try {
-          const blob = await openingAudio(chunk, gap);
-          throwIfAborted(signal);
-          if (blob) {
-            onProgress?.({ stage: 'transcribing', percent: basePercent,
-              message: 'ตรวจเสียงช่วงต้นที่ยังไม่มีคำบรรยาย' });
-            const body = buildTranscriptionFormData(
-              { ...chunk, blob, filename: 'opening.wav' }, usedModel, '',
-            );
-            const retry = await fetch(GROQ_ENDPOINT, {
-              method: 'POST', body, signal,
-              headers: { Authorization: `Bearer ${apiKeys[activeKeyIndex]}` },
-            });
-            if (retry.ok) {
-              const result = await retry.json() as GroqTranscriptionResponse;
-              const recovered: SubtitleCue[] = [];
-              for (const line of result.segments ?? []) {
-                if (!line || typeof line.text !== 'string' || !line.text.trim() ||
-                    !isFiniteNumber(line.start) || !isFiniteNumber(line.end)) continue;
-                const start = Math.max(0, line.start - 0.5);
-                const end = Math.min(gap, line.end - 0.5);
-                if (end <= start) continue;
-                recovered.push({
-                  id: 0, zh: line.text.trim(), th: '',
-                  start: chunk.offsetSeconds + start, end: chunk.offsetSeconds + end,
-                  noSpeechProb: line.no_speech_prob, avgLogprob: line.avg_logprob,
-                });
-              }
-              chunkRawCues.push(...recovered);
-              chunkRawCues.sort((a, b) => a.start - b.start);
-            }
-          }
-        } catch {
-          // A failed optional pass must not lose a successful primary transcript.
-          throwIfAborted(signal);
-        }
+    const primary = applyHallucinationFilter(chunkRawCues, settings);
+    const windows = retriesLeft ? await uncoveredWindows(chunk, primary).catch(() => []) : [];
+    // Sample the beginning, middle and end first on long gaps.
+    const priority = new Set([0, Math.floor(windows.length / 2), windows.length - 1]);
+    const ordered = [...windows.filter((_, i) => priority.has(i)),
+      ...windows.filter((_, i) => !priority.has(i))];
+    for (const gaps of ordered) {
+      if (!retriesLeft || !apiKeys[activeKeyIndex]) break;
+      throwIfAborted(signal);
+      const offset = gaps[0].start;
+      const duration = gaps[gaps.length - 1].end - offset;
+      try {
+        const audio = await gapAudio(chunk, offset, duration, gaps);
         throwIfAborted(signal);
+        if (!audio) continue;
+        retriesLeft--;
+        onProgress?.({ stage: 'transcribing', percent: basePercent,
+          message: `ตรวจเสียงที่ขาดช่วง · วินาทีที่ ${Math.floor(chunk.offsetSeconds + offset)}` });
+        const body = buildTranscriptionFormData(
+          { ...chunk, blob: audio.blob, filename: 'gap.wav' }, usedModel, '',
+        );
+        const retry = await fetch(GROQ_ENDPOINT, {
+          method: 'POST', body, signal,
+          headers: { Authorization: `Bearer ${apiKeys[activeKeyIndex]}` },
+        });
+        if (!retry.ok) { retriesLeft = 0; break; }
+        const result = await retry.json() as GroqTranscriptionResponse;
+        for (const line of result.segments ?? []) {
+          if (!line || typeof line.text !== 'string' || !line.text.trim() ||
+              !isFiniteNumber(line.start) || !isFiniteNumber(line.end)) continue;
+          const start = offset + line.start - 0.5;
+          const end = offset + line.end - 0.5;
+          const middle = (start + end) / 2;
+          const gap = audio.audible.find(g => middle >= g.start && middle < g.end);
+          if (!gap || end <= start) continue;
+          const from = Math.max(start, gap.start);
+          const to = Math.min(end, gap.end);
+          if (to - from < (end - start) * 0.6) continue;
+          chunkRawCues.push({
+            id: 0, zh: line.text.trim(), th: '',
+            start: chunk.offsetSeconds + from, end: chunk.offsetSeconds + to,
+            noSpeechProb: line.no_speech_prob, avgLogprob: line.avg_logprob,
+          });
+        }
+      } catch {
+        throwIfAborted(signal);
+        retriesLeft = 0;
       }
     }
-
+    throwIfAborted(signal);
+    chunkRawCues.sort((a, b) => a.start - b.start);
     for (const cue of chunkRawCues) {
       cue.id = nextId++;
       rawCues.push(cue);
