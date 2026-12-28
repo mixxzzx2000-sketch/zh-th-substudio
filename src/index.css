@@ -3743,8 +3743,15 @@ body,.ambience {background:radial-gradient(ellipse at 18% -16%,#264440 0%,transp
 .cue-row[data-current="true"]{background:linear-gradient(140deg,#483725,#23332c);box-shadow:inset 3px 0 var(--amber),var(--shell)}
 .glass-input:focus,.cue-editor textarea:focus,.search-box:focus-within{box-shadow:inset 0 0 0 1px var(--amber),var(--recess)}
 .glass-toggle input:checked::before,.progress-track span,.library-watch-track span,.library-quota-track span,.trim-band{background:linear-gradient(100deg,#65baa1,#d8c997 65%,#ffa158)}
-.trim-handle,.playhead,.marker,.status-dot{background:var(--gold);color:#392413}
-.timeline .trim-handle{border-radius:8px 4px 8px 4px;box-shadow:var(--relief)}
+.timeline .trim-handle i,.status-dot{background:var(--gold);color:#392413}
+.timeline .trim-handle i::after{background:#6c3514}
+.timeline .trim-band{background:linear-gradient(180deg,#ffc27455,#f1963626);box-shadow:inset 0 1px #ffbd75,inset 0 -1px #e09349}
+.timeline .ruler{opacity:.95}
+.timeline .timeline-rail{border-radius:6px}
+.stage,.library-page,.inspector .scroll-area{scrollbar-width:thin;scrollbar-color:#55736a transparent}
+.stage::-webkit-scrollbar,.library-page::-webkit-scrollbar{width:5px}
+.stage::-webkit-scrollbar-thumb,.library-page::-webkit-scrollbar-thumb{background:#55736a;border-radius:6px}
+.timeline .trim-handle i{box-shadow:var(--relief)}
 .studio .cinema:not(.is-fullscreen){box-shadow:var(--shell);background:#0a1615}
 .studio .cinema[data-loaded=false]{border-radius:44px 13px 52px 14px}
 .studio .cinema[data-loaded=true]:not(.is-fullscreen){border-radius:17px 17px 27px 12px}
