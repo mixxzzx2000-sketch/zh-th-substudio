@@ -71,6 +71,7 @@ const CloudProjectsModal = lazy(() => import('./components/CloudProjectsModal'))
 import type { CloudProject, CloudProjectRef } from './services/cloudProjects';
 import { useCloudLibrary, type LibraryViewItem } from './services/cloudLibrary';
 import {
+  sourceScript,
   OPENROUTER_MODEL_PRESETS,
   type AppSettings,
   type BatchState,
@@ -292,8 +293,8 @@ const DISPLAY_MODES: {
   label: string;
 }[] = [
   { value: 'th', label: 'ไทย' },
-  { value: 'both', label: 'จีน+ไทย' },
-  { value: 'zh', label: '中文' },
+  { value: 'both', label: 'ซับคู่' },
+  { value: 'zh', label: 'ต้นฉบับ' },
   { value: 'off', label: 'ปิด' },
 ];
 
@@ -704,9 +705,6 @@ export default function App() {
   const [transcriptRange, setTranscriptRange] = useState<TrimRange | null>(null);
 
   const [cues, setCues] = useState<SubtitleCue[]>([]);
-  const [audioLanguage, setAudioLanguage] = useState<'zh' | 'en'>('zh');
-  const isEnglish = (cues.length ? cues[0].sourceLanguage ?? 'zh' : audioLanguage) === 'en';
-  const labelSource = (value: SubtitleDisplayMode) => value === 'both' ? 'EN+ไทย' : 'EN';
   const [batchStates, setBatchStates] = useState<Record<number, BatchState>>({});
   const [displayMode, setDisplayMode] = useState<SubtitleDisplayMode>('both');
   const [exportMode, setExportMode] = useState<ExportMode>('th');
@@ -2861,7 +2859,6 @@ export default function App() {
           let incompleteReview = false;
           await transcribeAudioChunks(chunks, settings, report, signal, {
             onReviewIncomplete: () => { incompleteReview = true; },
-            sourceLanguage: isResume && initialCues.length ? initialCues[0].sourceLanguage ?? 'zh' : audioLanguage,
             startingCueId: workingCues.length + 1,
             displayChunkOffset: baseCompletedChunks,
             displayChunkTotal: grandTotalChunks,
@@ -3264,7 +3261,8 @@ export default function App() {
       return;
     }
 
-    const source = isEnglish ? 'EN' : 'ZH';
+    const script = sourceScript(exportCues.map(c => c.zh).join(' '));
+    const source = script === 'mixed' ? 'ZH-EN' : script === 'und' ? 'SRC' : script.toUpperCase();
     const language = mode === 'both' ? source + '-TH' : mode === 'zh' ? source : 'TH';
 
     downloadFile(
@@ -3785,7 +3783,7 @@ export default function App() {
                   {currentCue && displayMode !== 'off' && (
                     <div className="cinema-captions" key={currentCue.id}>
                       {(displayMode === 'both' || displayMode === 'zh') && currentCue.zh &&
-                        <span lang={currentCue.sourceLanguage ?? 'zh'}>{currentCue.zh}</span>}
+                        <span lang={sourceScript(currentCue.zh) === 'mixed' ? 'mul' : sourceScript(currentCue.zh)}>{currentCue.zh}</span>}
                       {(displayMode === 'both' || displayMode === 'th') && currentCue.th &&
                         <span lang="th">{currentCue.th}</span>}
                     </div>
@@ -4133,7 +4131,7 @@ export default function App() {
                 <Captions size={16} aria-hidden="true" />
                 <span>คำบรรยาย</span>
               </span>
-              <SegmentedControl<SubtitleDisplayMode> label="ภาษาคำบรรยายบนวิดีโอ" options={isEnglish ? DISPLAY_MODES.map(m => m.value === 'zh' || m.value === 'both' ? { ...m, label: labelSource(m.value) } : m) : DISPLAY_MODES}
+              <SegmentedControl<SubtitleDisplayMode> label="ภาษาคำบรรยายบนวิดีโอ" options={DISPLAY_MODES}
                 value={displayMode} onChange={setDisplayMode} />
             </div>
           </section>
@@ -4193,14 +4191,6 @@ export default function App() {
             </div>
 
             <div className="dock-actions">
-              <div className="flex items-center gap-3">
-                <span className="shrink-0 text-sm">ภาษาเสียง</span>
-                <div className="min-w-0 flex-1">
-                  <SegmentedControl<'zh' | 'en'> label="ภาษาเสียงต้นฉบับ"
-                    options={[{ value: 'zh', label: 'จีน' }, { value: 'en', label: 'อังกฤษ' }]}
-                    value={audioLanguage} onChange={lang => { if (!isProcessing) setAudioLanguage(lang); }} />
-                </div>
-              </div>
               {hasIncompleteTx && transcriptionProgress && (
                 <button
                   type="button"
@@ -4214,7 +4204,7 @@ export default function App() {
               )}
               <button type="button" className="glass-btn-primary automatic" disabled={!canProcess}
                 onClick={() => transcribe(true)}>
-                <AudioLines size={22} />ถอดเสียง{audioLanguage === 'en' ? 'อังกฤษ' : 'จีน'}และแปลไทยอัตโนมัติ
+                <AudioLines size={22} />ถอดเสียงจีน/อังกฤษและแปลไทย
               </button>
               <div className="dock-secondary-actions">
                 <button type="button" className="glass-btn" disabled={!canProcess} onClick={() => transcribe(false)}>
@@ -4415,7 +4405,7 @@ export default function App() {
                 ref={element => { if (element) element.inert = tab !== 'export'; }}>
                 <div className="scroll-area export-options">
                   <h2>ภาษาของไฟล์ SRT</h2>
-                  <SegmentedControl<ExportMode> label="ภาษาสำหรับส่งออก" options={isEnglish ? EXPORT_MODES.map(m => m.value === 'zh' || m.value === 'both' ? { ...m, label: labelSource(m.value) } : m) : EXPORT_MODES}
+                  <SegmentedControl<ExportMode> label="ภาษาสำหรับส่งออก" options={EXPORT_MODES}
                     value={exportMode} onChange={setExportMode} />
                   <label className="glass-toggle">
                     เริ่มเวลาตามคลิปที่ตัด (00:00)

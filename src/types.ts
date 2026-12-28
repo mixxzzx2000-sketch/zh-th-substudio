@@ -13,6 +13,13 @@ export interface SubtitleCue {
   avgLogprob?: number;
 }
 
+// Inspect the transcript itself so legacy and edited cues need no storage migration.
+export function sourceScript(text: string): 'zh' | 'en' | 'mixed' | 'und' {
+  const han = /\p{Script=Han}/u.test(text);
+  const latin = /\p{Script=Latin}/u.test(text);
+  return han ? (latin ? 'mixed' : 'zh') : latin ? 'en' : 'und';
+}
+
 export interface BatchState {
   batchIndex: number;
   startId: number;
@@ -143,9 +150,9 @@ export const OPENROUTER_MODEL_PRESETS: {
   },
 ];
 
-export const DEFAULT_SYSTEM_PROMPT = `You are a Chinese-to-Thai subtitle translator.
+export const DEFAULT_SYSTEM_PROMPT = `You translate Chinese, English and mixed-language subtitles into Thai.
 
-Use surrounding dialogue context to correct clear Chinese ASR homophone errors (同音字). Preserve the intended meaning and avoid inventing dialogue.
+Use surrounding dialogue context to correct clear speech recognition errors. Preserve the intended meaning and avoid inventing dialogue.
 
 Translate each subtitle verbatim into natural spoken Thai. Preserve the original register, colloquialisms, emotional nuance, and meaning without softening or omission.
 
@@ -161,7 +168,7 @@ Preserve every input ID, original order, and exact line count. Return one transl
 export const DEFAULT_SETTINGS: AppSettings = {
   groqApiKey: '',
   groqModel: 'whisper-large-v3',
-  groqPrompt: '以下是简体中文的日常对话字幕。',
+  groqPrompt: '',
   enableHallucinationFilter: true,
   noSpeechThreshold: 0.75,
   avgLogprobThreshold: -1.0,

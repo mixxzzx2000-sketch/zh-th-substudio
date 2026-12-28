@@ -1,6 +1,6 @@
 import { memo, type ChangeEvent } from 'react';
 import { ArrowRight, CheckCircle2, Play } from 'lucide-react';
-import type { SubtitleCue } from '../types';
+import { sourceScript, type SubtitleCue } from '../types';
 import { formatDisplayTime } from '../utils/srt';
 
 export interface SubtitleRowProps {
@@ -30,6 +30,8 @@ function SubtitleRowComponent({
   onFocusTh,
   onBlurZh,
 }: SubtitleRowProps) {
+  const script = sourceScript(cue.zh);
+  const sourceLabel = script === 'mixed' ? 'ZH/EN' : script === 'und' ? 'SRC' : script.toUpperCase();
   function handleZhChange(event: ChangeEvent<HTMLTextAreaElement>) {
     onEditCue(cue.id, 'zh', event.target.value);
   }
@@ -71,12 +73,12 @@ function SubtitleRowComponent({
         </p>
       )}
       <label className="cue-editor">
-        <span className="cue-lang-pill">{cue.sourceLanguage === 'en' ? 'EN' : 'ZH'}</span>
+        <span className="cue-lang-pill">{sourceLabel}</span>
         <textarea
-          lang={cue.sourceLanguage ?? 'zh'}
+          lang={script === 'mixed' ? 'mul' : script}
           rows={2}
           spellCheck={false}
-          aria-label={`ภาษา${cue.sourceLanguage === 'en' ? 'อังกฤษ' : 'จีน'} บรรทัดที่ ${cue.id}`}
+          aria-label={`ต้นฉบับ ${sourceLabel} บรรทัดที่ ${cue.id}`}
           value={cue.zh}
           disabled={isProcessing}
           onFocus={onFocusZh}

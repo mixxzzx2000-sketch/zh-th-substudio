@@ -1,3 +1,4 @@
+import { sourceScript } from '../types';
 import type {
   AppSettings,
   ProcessingProgress,
@@ -34,7 +35,6 @@ export interface TranscribeChunkCompletedPayload {
 }
 
 export interface TranscribeAudioOptions {
-  sourceLanguage?: 'zh' | 'en';
   startingCueId?: number;
   displayChunkOffset?: number;
   displayChunkTotal?: number;
@@ -209,12 +209,11 @@ function buildTranscriptionFormData(
   chunk: AudioChunk,
   model: GroqWhisperModel,
   prompt: string,
-  language: 'zh' | 'en',
 ): FormData {
   const formData = new FormData();
   formData.append('file', chunk.blob, chunk.filename);
   formData.append('model', model);
-  formData.append('language', language);
+  // Leave language unset on each request, including local reviews and gap recovery.
   formData.append('response_format', 'verbose_json');
   formData.append('timestamp_granularities[]', 'segment');
   formData.append('temperature', '0');
@@ -260,7 +259,10 @@ function reconcile(primary: SubtitleCue[], review: SubtitleCue[], settings: AppS
         && line.avgLogprob > prior.avgLogprob + 0.25;
       const addsWords = a.length >= 2 && b.length > a.length && b.includes(a)
         && b !== a.repeat(Math.floor(b.length / a.length));
-      if (aligned && stronger && (addsWords ||
+      const localScript = sourceScript(line.zh);
+      const switchDetected = localScript !== 'und' && localScript !== sourceScript(prior.zh)
+        && (prior.avgLogprob ?? 0) < -0.65 && (line.avgLogprob ?? -Infinity) > -0.6;
+      if (aligned && stronger && (switchDetected || addsWords ||
           ((prior.avgLogprob ?? 0) < settings.avgLogprobThreshold && b.length >= a.length))) {
         prior.zh = line.zh;
         prior.noSpeechProb = line.noSpeechProb;
@@ -401,8 +403,8 @@ export async function transcribeAudioChunks(
   throwIfAborted(signal);
 
   const apiKeys = parseGroqApiKeys(settings.groqApiKey);
-  const language = options?.sourceLanguage ?? 'zh';
-  const prompt = language === 'en' ? '' : settings.groqPrompt.trim();
+  const hint = settings.groqPrompt.trim();
+  const prompt = hint === '以下是简体中文的日常对话字幕。' ? '' : hint;
 
   if (apiKeys.length === 0) {
     throw new Error('กรุณาระบุ Groq API Key ในหน้าตั้งค่า');
@@ -475,7 +477,7 @@ export async function transcribeAudioChunks(
         onProgress?.({
           stage: 'transcribing',
           percent: basePercent,
-          message: `กำลังถอดเสียงภาษา${language === 'en' ? 'อังกฤษ' : 'จีน'} ${chunkLabel}${modelSuffix}${keySuffix}`,
+          message: `กำลังถอดเสียงจีนและอังกฤษอัตโนมัติ ${chunkLabel}${modelSuffix}${keySuffix}`,
         });
       } else if (candidate.keyIndex !== activeKeyIndex) {
         onProgress?.({
@@ -494,7 +496,7 @@ export async function transcribeAudioChunks(
       triedAnyCandidate = true;
       activeKeyIndex = candidate.keyIndex;
 
-      const formData = buildTranscriptionFormData(chunk, candidate.model, prompt, language);
+      const formData = buildTranscriptionFormData(chunk, candidate.model, prompt);
       const res = await fetch(GROQ_ENDPOINT, {
         method: 'POST',
         headers: {
@@ -621,7 +623,7 @@ export async function transcribeAudioChunks(
       audio: NonNullable<Awaited<ReturnType<typeof reviewAudio>>>,
       offset: number, duration: number, filename: string,
     ): Promise<SubtitleCue[]> => {
-      const body = buildTranscriptionFormData({ ...chunk, blob: audio.blob, filename }, usedModel, '', language);
+      const body = buildTranscriptionFormData({ ...chunk, blob: audio.blob, filename }, usedModel, '');
       const retry = await fetch(GROQ_ENDPOINT, {
         method: 'POST', body, signal,
         headers: { Authorization: `Bearer ${apiKeys[activeKeyIndex]}` },
@@ -739,7 +741,8 @@ export async function transcribeAudioChunks(
     }
 
     for (const cue of chunkRawCues) {
-      cue.sourceLanguage = language;
+      const script = sourceScript(cue.zh);
+      if (script === 'zh' || script === 'en') cue.sourceLanguage = script;
       cue.id = nextId++;
       rawCues.push(cue);
     }
