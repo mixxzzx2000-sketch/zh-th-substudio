@@ -71,12 +71,12 @@ function SubtitleRowComponent({
         </p>
       )}
       <label className="cue-editor">
-        <span className="cue-lang-pill">ZH</span>
+        <span className="cue-lang-pill">{cue.sourceLanguage === 'en' ? 'EN' : 'ZH'}</span>
         <textarea
-          lang="zh"
+          lang={cue.sourceLanguage ?? 'zh'}
           rows={2}
           spellCheck={false}
-          aria-label={`ภาษาจีน บรรทัดที่ ${cue.id}`}
+          aria-label={`ภาษา${cue.sourceLanguage === 'en' ? 'อังกฤษ' : 'จีน'} บรรทัดที่ ${cue.id}`}
           value={cue.zh}
           disabled={isProcessing}
           onFocus={onFocusZh}

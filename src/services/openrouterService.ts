@@ -413,7 +413,14 @@ export async function translateSingleBatch(
     return {};
   }
 
-  const systemMessage = buildSystemMessage(settings, glossaryPrompt);
+  const english = batchCues[0]?.sourceLanguage === 'en';
+  const systemMessage = buildSystemMessage(english ? {
+    ...settings,
+    customSystemPrompt: settings.customSystemPrompt
+      .replace(/Chinese-to-Thai/gi, 'English-to-Thai')
+      .replace(/Chinese ASR homophone errors \(同音字\)/gi, 'English ASR errors')
+      + '\nThe zh field contains English source dialogue. Translate it directly to Thai.',
+  } : settings, glossaryPrompt);
   const userMessage = buildUserMessage(batchCues, prevContextCues, glossaryPrompt);
 
   const payload = {

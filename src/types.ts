@@ -2,7 +2,9 @@ export interface SubtitleCue {
   id: number;
   start: number;
   end: number;
+  /** Original transcript. The legacy zh key keeps existing projects compatible. */
   zh: string;
+  sourceLanguage?: 'zh' | 'en';
   th: string;
   batchIndex?: number;
   filteredOut?: boolean;

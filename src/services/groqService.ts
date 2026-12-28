@@ -34,6 +34,7 @@ export interface TranscribeChunkCompletedPayload {
 }
 
 export interface TranscribeAudioOptions {
+  sourceLanguage?: 'zh' | 'en';
   startingCueId?: number;
   displayChunkOffset?: number;
   displayChunkTotal?: number;
@@ -207,11 +208,12 @@ function buildTranscriptionFormData(
   chunk: AudioChunk,
   model: GroqWhisperModel,
   prompt: string,
+  language: 'zh' | 'en',
 ): FormData {
   const formData = new FormData();
   formData.append('file', chunk.blob, chunk.filename);
   formData.append('model', model);
-  formData.append('language', 'zh');
+  formData.append('language', language);
   formData.append('response_format', 'verbose_json');
   formData.append('timestamp_granularities[]', 'segment');
   formData.append('temperature', '0');
@@ -374,7 +376,8 @@ export async function transcribeAudioChunks(
   throwIfAborted(signal);
 
   const apiKeys = parseGroqApiKeys(settings.groqApiKey);
-  const prompt = settings.groqPrompt.trim();
+  const language = options?.sourceLanguage ?? 'zh';
+  const prompt = language === 'en' ? '' : settings.groqPrompt.trim();
 
   if (apiKeys.length === 0) {
     throw new Error('กรุณาระบุ Groq API Key ในหน้าตั้งค่า');
@@ -447,7 +450,7 @@ export async function transcribeAudioChunks(
         onProgress?.({
           stage: 'transcribing',
           percent: basePercent,
-          message: `กำลังถอดเสียงภาษาจีน ${chunkLabel}${modelSuffix}${keySuffix}`,
+          message: `กำลังถอดเสียงภาษา${language === 'en' ? 'อังกฤษ' : 'จีน'} ${chunkLabel}${modelSuffix}${keySuffix}`,
         });
       } else if (candidate.keyIndex !== activeKeyIndex) {
         onProgress?.({
@@ -466,7 +469,7 @@ export async function transcribeAudioChunks(
       triedAnyCandidate = true;
       activeKeyIndex = candidate.keyIndex;
 
-      const formData = buildTranscriptionFormData(chunk, candidate.model, prompt);
+      const formData = buildTranscriptionFormData(chunk, candidate.model, prompt, language);
       const res = await fetch(GROQ_ENDPOINT, {
         method: 'POST',
         headers: {
@@ -625,7 +628,7 @@ export async function transcribeAudioChunks(
         onProgress?.({ stage: 'transcribing', percent: basePercent,
           message: `ตรวจเสียงที่ขาดช่วง · วินาทีที่ ${Math.floor(chunk.offsetSeconds + offset)}` });
         const body = buildTranscriptionFormData(
-          { ...chunk, blob: audio.blob, filename: 'gap.wav' }, usedModel, '',
+          { ...chunk, blob: audio.blob, filename: 'gap.wav' }, usedModel, '', language,
         );
         const retry = await fetch(GROQ_ENDPOINT, {
           method: 'POST', body, signal,
@@ -658,6 +661,7 @@ export async function transcribeAudioChunks(
     throwIfAborted(signal);
     chunkRawCues.sort((a, b) => a.start - b.start);
     for (const cue of chunkRawCues) {
+      cue.sourceLanguage = language;
       cue.id = nextId++;
       rawCues.push(cue);
     }
