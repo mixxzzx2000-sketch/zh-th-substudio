@@ -3682,8 +3682,8 @@ body,.ambience {background:radial-gradient(ellipse at 18% -16%,#264440 0%,transp
   background:var(--enamel);box-shadow:var(--shell);border-color:var(--rule);
 }
 .glass-panel,.library-summary,.library-page-header {border-radius:28px 12px 32px 14px}
-.inspector.glass-panel{border-radius:16px 38px 18px 36px;background:linear-gradient(153deg,#293f3c,#172725 40%,#101e1d 90%)}
-.dock.glass-panel{border-radius:14px 32px 18px 32px}
+.inspector.glass-panel{border-radius:18px 38px 20px 36px;background:linear-gradient(153deg,#293f3c,#172725 40%,#101e1d 90%)}
+.dock.glass-panel{border-radius:16px 32px 20px 32px}
 .cinema-bar.glass-panel{border-radius:25px 11px 25px 11px}
 .settings-sheet,.glossary-sheet {border-radius:36px 14px 36px 14px;background:linear-gradient(155deg,#213732,#101e1b 65%);color:var(--text)}
 .settings-sheet::backdrop{background:#030b0ada;backdrop-filter:none}
@@ -3692,7 +3692,7 @@ body,.ambience {background:radial-gradient(ellipse at 18% -16%,#264440 0%,transp
   background:linear-gradient(145deg,#263c37,#192924);border-radius:18px 9px 23px 10px;box-shadow:var(--shell)
 }
 .studio .glass-btn,.studio .control-glass,.settings-sheet .glass-btn,.player-btn,.library-card .glass-btn,.glass-btn,.control-glass {
-  background:var(--raised);color:var(--text);box-shadow:var(--relief);border-radius:16px 9px 16px 9px;border-color:transparent;
+  background:var(--raised);color:var(--text);box-shadow:var(--relief);border-radius:16px 11px 16px 11px;border-color:transparent;
 }
 .studio .circle,.studio .player-btn:not(.player-speed-btn),.settings-sheet .circle,.circle {
   border-radius:50% 45% 50% 40%;
@@ -3702,7 +3702,7 @@ body,.ambience {background:radial-gradient(ellipse at 18% -16%,#264440 0%,transp
   background:var(--gold);color:#322114;text-shadow:none;border-color:transparent;
   box-shadow:inset 1px 1px 1px #fff6d8a6,inset 0 -2px 2px #a4431d85,0 3px 0 #763e23,0 9px 19px -9px #fc8e4385;
 }
-.glass-btn-primary,.draft-resume-btn,.library-open-btn{border-radius:23px 10px 23px 10px;font-weight:700}
+.glass-btn-primary,.draft-resume-btn,.library-open-btn{border-radius:23px 12px 23px 12px;font-weight:700}
 .glass-btn-primary svg,.app-mark svg,.draft-resume-btn svg,.cinema-play-overlay svg,.player-btn-play svg{color:inherit}
 .studio .glass-btn:disabled,.settings-sheet .glass-btn:disabled{opacity:.57}
 .studio .glass-btn-primary:disabled{background:linear-gradient(165deg,#977550,#795338);color:#ffe5c6;opacity:.78;box-shadow:var(--relief)}
@@ -3710,7 +3710,7 @@ body,.ambience {background:radial-gradient(ellipse at 18% -16%,#264440 0%,transp
 .studio .segments,.settings-sheet .segments,.search-box,.glass-input,.trim-field,.cue-editor textarea,.stats,.srt-drawer,.library-rename-input {
   background:#0b1917;box-shadow:var(--recess);border-radius:17px 9px 17px 9px;border-color:var(--rule)
 }
-.segment-rail button,.segment-thumb{border-radius:14px 7px 14px 7px}
+.segment-rail button,.segment-thumb{border-radius:14px 9px 14px 9px}
 .segments .segment-thumb {background:linear-gradient(155deg,#57746a,#334e47);box-shadow:var(--relief);transition-duration:560ms;transition-timing-function:var(--ease-fluid)}
 .segment-rail button[aria-pressed=true],.segment-rail button[aria-pressed=true] svg{color:#ffdaa1}
 .studio .stats{background:linear-gradient(110deg,#101d1b,#0b1716);border-radius:20px 8px 20px 8px}
@@ -3786,7 +3786,7 @@ body,.ambience {background:radial-gradient(ellipse at 18% -16%,#264440 0%,transp
   .cinema .drop-target strong{font-size:22px}
   .cinema .drop-target > span:not(.upload-emblem){max-width:58%;font-size:12px}
   .settings-sheet,.glossary-sheet{border-radius:25px 25px 0 0}
-  .studio .inspector{border-radius:14px 26px 14px 26px}
+  .studio .inspector{border-radius:16px 26px 16px 26px}
 }
 @media(max-width:520px){
   .cinema .drop-target .film-light{width:100%;left:0}
