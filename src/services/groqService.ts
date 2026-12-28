@@ -223,10 +223,47 @@ function buildTranscriptionFormData(
   return formData;
 }
 
-// Collapse clear phrase loops only on new ASR output, never on user edits.
-function cleanWhisperText(text: string): string {
-  return text.replace(/([\p{L}\p{N}]{4,48}?)(?:[\s\p{P}]*\1){2,}/gu, '$1')
-    .replace(/([\p{L}\p{N}]{2,3})(?:[\s\p{P}]*\1){4,}/gu, '$1$1');
+// Both extractors produce 16 kHz mono audio. Decode only a bounded prefix.
+async function openingAudio(chunk: AudioChunk, seconds: number) {
+  const rate = 16000;
+  const count = Math.floor(seconds * rate);
+  const pad = rate / 2;
+  const pcm = new Int16Array(count + pad * 2);
+  if (chunk.blob.type === 'audio/wav') {
+    const bytes = await chunk.blob.slice(44, 44 + count * 2).arrayBuffer();
+    pcm.set(new Int16Array(bytes), pad);
+  } else if (chunk.blob.type === 'audio/mpeg' && typeof OfflineAudioContext !== 'undefined') {
+    const ctx = new OfflineAudioContext(1, 1, rate);
+    const decoded = await ctx.decodeAudioData(await chunk.blob.slice(0, 160000).arrayBuffer());
+    const channel = decoded.getChannelData(0);
+    for (let i = 0; i < Math.min(count, channel.length); i++) {
+      pcm[i + pad] = Math.round(Math.max(-1, Math.min(1, channel[i])) * 32767);
+    }
+  } else return;
+  let peak = 0;
+  let audible = 0;
+  for (const value of pcm) {
+    peak = Math.max(peak, Math.abs(value));
+    if (Math.abs(value) > 100) audible++;
+  }
+  if (audible < 400) return;
+  const gain = Math.min(6, 28000 / peak);
+  if (gain > 1) for (let i = 0; i < pcm.length; i++) pcm[i] = Math.round(pcm[i] * gain);
+  const header = new DataView(new ArrayBuffer(44));
+  header.setUint32(0, 0x52494646);
+  header.setUint32(4, 36 + pcm.byteLength, true);
+  header.setUint32(8, 0x57415645);
+  header.setUint32(12, 0x666d7420);
+  header.setUint32(16, 16, true);
+  header.setUint16(20, 1, true);
+  header.setUint16(22, 1, true);
+  header.setUint32(24, rate, true);
+  header.setUint32(28, rate * 2, true);
+  header.setUint16(32, 2, true);
+  header.setUint16(34, 16, true);
+  header.setUint32(36, 0x64617461);
+  header.setUint32(40, pcm.byteLength, true);
+  return new Blob([header.buffer, pcm.buffer], { type: 'audio/wav' });
 }
 
 export function applyHallucinationFilter(
@@ -246,30 +283,15 @@ export function applyHallucinationFilter(
     .filter(Boolean);
 
   const keys = cues.map(cue => normalizeSubtitleText(cue.zh.trim()));
-  let runStart = 0;
   let lastKept = -1;
   return cues.map((cue, i) => {
     const normalized = keys[i] ?? '';
     const searchable = cue.zh.trim().normalize('NFKC').toLowerCase();
-    const prev = cues[i - 1];
-    if (prev && cue.start - prev.end > 1.2) runStart = i;
     const kept = cues[lastKept];
     const overlap = kept ? Math.min(kept.end, cue.end) - Math.max(kept.start, cue.start) : 0;
-    let duplicate = !!kept && normalized === keys[lastKept] && overlap > 0 &&
-      overlap >= 0.6 * Math.min(kept.end - kept.start, cue.end - cue.start);
-
-    // Require two complete prior cycles before suppressing a recurring sequence.
-    for (let period = 1; !duplicate && period <= 4; period++) {
-      const history = period === 1 && normalized.length <= 2 ? 3 : period * 2;
-      if (i - history < runStart) continue;
-      duplicate = true;
-      for (let j = i; j >= i - history + period; j--) {
-        if (!keys[j] || keys[j] !== keys[j - period]) {
-          duplicate = false;
-          break;
-        }
-      }
-    }
+    const duplicate = !!kept && normalized === keys[lastKept] &&
+      overlap > 0 && Math.abs(cue.start - kept.start) < 0.15 &&
+      overlap >= 0.85 * Math.min(kept.end - kept.start, cue.end - cue.start);
     const likelySilence = isFiniteNumber(cue.noSpeechProb) && cue.noSpeechProb > settings.noSpeechThreshold;
     const uncertain = isFiniteNumber(cue.avgLogprob) && cue.avgLogprob < settings.avgLogprobThreshold;
     let filterReason: string | undefined;
@@ -278,7 +300,7 @@ export function applyHallucinationFilter(
       filterReason = 'empty-text';
     } else if (likelySilence && uncertain) {
       filterReason = 'high-no-speech';
-    } else if (blacklist.some(entry => searchable.includes(entry))) {
+    } else if (blacklist.some(entry => searchable === entry || normalized === normalizeSubtitleText(entry))) {
       filterReason = 'blacklist-match';
     } else if (duplicate) {
       filterReason = 'consecutive-duplicate';
@@ -534,8 +556,52 @@ export async function transcribeAudioChunks(
 
     }
 
+    // Only retry the leading gap of a fresh run. Never replace original lines.
+    if (index === 0 && displayOffset === 0 && apiKeys[activeKeyIndex]) {
+      const first = applyHallucinationFilter(chunkRawCues, settings).find(c => !c.filteredOut);
+      const gap = Math.min(28, first ? first.start - chunk.offsetSeconds : chunk.durationSeconds);
+      if (gap >= 1.2) {
+        try {
+          const blob = await openingAudio(chunk, gap);
+          throwIfAborted(signal);
+          if (blob) {
+            onProgress?.({ stage: 'transcribing', percent: basePercent,
+              message: 'ตรวจเสียงช่วงต้นที่ยังไม่มีคำบรรยาย' });
+            const body = buildTranscriptionFormData(
+              { ...chunk, blob, filename: 'opening.wav' }, usedModel, '',
+            );
+            const retry = await fetch(GROQ_ENDPOINT, {
+              method: 'POST', body, signal,
+              headers: { Authorization: `Bearer ${apiKeys[activeKeyIndex]}` },
+            });
+            if (retry.ok) {
+              const result = await retry.json() as GroqTranscriptionResponse;
+              const recovered: SubtitleCue[] = [];
+              for (const line of result.segments ?? []) {
+                if (!line || typeof line.text !== 'string' || !line.text.trim() ||
+                    !isFiniteNumber(line.start) || !isFiniteNumber(line.end)) continue;
+                const start = Math.max(0, line.start - 0.5);
+                const end = Math.min(gap, line.end - 0.5);
+                if (end <= start) continue;
+                recovered.push({
+                  id: 0, zh: line.text.trim(), th: '',
+                  start: chunk.offsetSeconds + start, end: chunk.offsetSeconds + end,
+                  noSpeechProb: line.no_speech_prob, avgLogprob: line.avg_logprob,
+                });
+              }
+              chunkRawCues.push(...recovered);
+              chunkRawCues.sort((a, b) => a.start - b.start);
+            }
+          }
+        } catch {
+          // A failed optional pass must not lose a successful primary transcript.
+          throwIfAborted(signal);
+        }
+        throwIfAborted(signal);
+      }
+    }
+
     for (const cue of chunkRawCues) {
-      if (settings.enableHallucinationFilter) cue.zh = cleanWhisperText(cue.zh);
       cue.id = nextId++;
       rawCues.push(cue);
     }
