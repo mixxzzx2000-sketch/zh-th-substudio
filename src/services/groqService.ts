@@ -239,6 +239,7 @@ export function applyHallucinationFilter(
     .map(entry => entry.trim().normalize('NFKC').toLowerCase())
     .filter(Boolean);
 
+  let previousEnd = -Infinity;
   let previousText = '';
   let consecutiveCount = 0;
 
@@ -248,7 +249,7 @@ export function applyHallucinationFilter(
     const searchable = text.normalize('NFKC').toLowerCase();
 
     if (normalized) {
-      if (normalized === previousText) {
+      if (normalized === previousText && cue.start - previousEnd < 0.6) {
         consecutiveCount += 1;
       } else {
         previousText = normalized;
@@ -256,23 +257,18 @@ export function applyHallucinationFilter(
       }
     }
 
+    previousEnd = cue.end;
+    const likelySilence = isFiniteNumber(cue.noSpeechProb) && cue.noSpeechProb > settings.noSpeechThreshold;
+    const uncertain = isFiniteNumber(cue.avgLogprob) && cue.avgLogprob < settings.avgLogprobThreshold;
     let filterReason: string | undefined;
 
     if (!normalized) {
       filterReason = 'empty-text';
-    } else if (
-      typeof cue.noSpeechProb === 'number' &&
-      cue.noSpeechProb > settings.noSpeechThreshold
-    ) {
+    } else if (likelySilence && uncertain) {
       filterReason = 'high-no-speech';
-    } else if (
-      typeof cue.avgLogprob === 'number' &&
-      cue.avgLogprob < settings.avgLogprobThreshold
-    ) {
-      filterReason = 'low-confidence';
     } else if (blacklist.some(entry => searchable.includes(entry))) {
       filterReason = 'blacklist-match';
-    } else if (consecutiveCount > 2) {
+    } else if (consecutiveCount > 2 && (likelySilence || uncertain)) {
       filterReason = 'consecutive-duplicate';
     }
 
@@ -470,16 +466,16 @@ export async function transcribeAudioChunks(
           typeof segment.text !== 'string' ||
           !isFiniteNumber(segment.start) ||
           !isFiniteNumber(segment.end) ||
-          segment.start < 0 ||
+          segment.end < 0 || segment.start >= chunk.durationSeconds ||
           segment.end < segment.start
         ) {
           continue;
         }
 
         const cue: SubtitleCue = {
-          id: nextId++,
-          start: chunk.offsetSeconds + segment.start,
-          end: chunk.offsetSeconds + segment.end,
+          id: 0,
+          start: chunk.offsetSeconds + Math.max(0, segment.start),
+          end: chunk.offsetSeconds + Math.min(chunk.durationSeconds, segment.end),
           zh: segment.text.trim(),
           th: '',
           noSpeechProb: isFiniteNumber(segment.no_speech_prob)
@@ -490,25 +486,43 @@ export async function transcribeAudioChunks(
             : undefined,
         };
         chunkRawCues.push(cue);
-        rawCues.push(cue);
+
       }
-    } else if (typeof data.text === 'string' && data.text.trim()) {
+    }
+    chunkRawCues.sort((a, b) => a.start - b.start);
+    // A zero-length cue is invisible during playback. Stop before the next line.
+    for (let i = 0; i < chunkRawCues.length; i++) {
+      const cue = chunkRawCues[i];
+      if (!cue || cue.end > cue.start) continue;
+      const next = chunkRawCues[i + 1];
+      if (next && next.start === cue.start) {
+        next.zh = cue.zh + next.zh;
+        chunkRawCues.splice(i--, 1);
+        continue;
+      }
+      cue.end = Math.min(cue.start + 0.8, next?.start ?? chunk.offsetSeconds + chunk.durationSeconds);
+    }
+    if (!chunkRawCues.length && typeof data.text === 'string' && data.text.trim()) {
       const duration =
         isFiniteNumber(data.duration) && data.duration > 0
           ? Math.min(data.duration, chunk.durationSeconds)
           : chunk.durationSeconds;
 
       const cue: SubtitleCue = {
-        id: nextId++,
+        id: 0,
         start: chunk.offsetSeconds,
         end: chunk.offsetSeconds + duration,
         zh: data.text.trim(),
         th: '',
       };
       chunkRawCues.push(cue);
-      rawCues.push(cue);
+
     }
 
+    for (const cue of chunkRawCues) {
+      cue.id = nextId++;
+      rawCues.push(cue);
+    }
     completedInRun += 1;
 
     const filteredChunkCues = applyHallucinationFilter(chunkRawCues, settings);
