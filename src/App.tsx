@@ -2805,7 +2805,9 @@ export default function App() {
               : 'กำลังส่งเสียงไปยัง Groq Whisper',
           });
 
+          let incompleteReview = false;
           await transcribeAudioChunks(chunks, settings, report, signal, {
+            onReviewIncomplete: () => { incompleteReview = true; },
             sourceLanguage: isResume && initialCues.length ? initialCues[0].sourceLanguage ?? 'zh' : audioLanguage,
             startingCueId: workingCues.length + 1,
             displayChunkOffset: baseCompletedChunks,
@@ -2903,7 +2905,7 @@ export default function App() {
               'info',
               workingCues.length
                 ? 'ทุกบรรทัดถูกกรองออก สามารถตรวจสอบได้ในรายการคำบรรยาย'
-                : 'ไม่พบเสียงพูดในช่วงเวลาที่เลือก',
+                : incompleteReview ? 'รอบแรกไม่มีข้อความและตรวจเสียงรอบสองไม่ครบ' : 'ไม่พบเสียงพูดในช่วงเวลาที่เลือก',
             );
             return;
           }
@@ -2923,6 +2925,9 @@ export default function App() {
                 ? `ถอดเสียงต่อครบทุกส่วนแล้ว (${count}/${workingCues.length} บรรทัด)`
                 : `ถอดเสียงสำเร็จ ${count}/${workingCues.length} บรรทัด (บันทึกจุดค้างอัตโนมัติแล้ว)`,
             );
+          }
+          if (incompleteReview && !signal.aborted) {
+            notify('info', 'ตรวจเสียงรอบสองไม่ครบ บันทึกผลรอบแรกและส่วนที่ตรวจสำเร็จแล้ว');
           }
         } finally {
           chunks.length = 0;
@@ -3033,7 +3038,7 @@ export default function App() {
     if (!batch?.length || !initial || !ensureKeys(false, true)) return;
 
     const context =
-      batchIndex > 0 ? batches[batchIndex - 1].slice(-3) : [];
+      batchIndex > 0 ? batches[batchIndex - 1].slice(-6) : [];
     const targetFile = file;
     const targetRange = { ...range };
     const targetTranscriptRange = transcriptRange ? { ...transcriptRange } : null;
@@ -3064,6 +3069,7 @@ export default function App() {
             settings,
             signal,
             glossaryPrompt,
+            batches[batchIndex + 1]?.slice(0, 3) ?? [],
           );
 
           if (signal.aborted) return;

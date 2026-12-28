@@ -98,7 +98,9 @@ function buildSystemMessage(
     [
       'STRICT OUTPUT CONTRACT',
       'Translate only the entries in LINES_TO_TRANSLATE into Thai.',
-      'Use PREVIOUS_CONTEXT_READ_ONLY solely for continuity.',
+      'Read the entire scene before translating. Use PREVIOUS_CONTEXT_READ_ONLY and NEXT_CONTEXT_READ_ONLY only for continuity.',
+      'Use nearby turns to resolve ASR errors, sentence fragments, names and pronouns. Preserve negation, amounts and who did what.',
+      'Prefer clear conversational Thai across subtitle boundaries. When uncertain convey the supported gist without inventing details or repeating a line.',
       ...(glossary
         ? [
             'Obey CHARACTER & TERM GLOSSARY 100% strictly for every matching name, term, and pronoun.',
@@ -109,7 +111,7 @@ function buildSystemMessage(
       '{"items":[{"id":number,"th":string}]}',
       'Preserve every input ID, original order, and exact line count.',
       'Each translation must be a non-empty string.',
-      'Do not translate or return previous context entries.',
+      'Never translate or return previous or next context entries.',
       'Do not merge, split, duplicate, or omit entries.',
       'Return valid JSON only, with zero extra commentary or Markdown.',
     ].join('\n'),
@@ -122,6 +124,7 @@ function buildUserMessage(
   batchCues: SubtitleCue[],
   prevContextCues: SubtitleCue[],
   glossaryPrompt?: string,
+  nextContext: SubtitleCue[] = [],
 ): string {
   const sections: string[] = [];
   const glossary = glossaryPrompt?.trim() ?? '';
@@ -130,7 +133,7 @@ function buildUserMessage(
     sections.push(`GLOSSARY_LOCK_READ_ONLY\n${glossary}`);
   }
 
-  const context = prevContextCues.slice(-3).map(cue => ({
+  const context = prevContextCues.slice(-6).map(cue => ({
     id: cue.id,
     zh: cue.zh,
     ...(cue.th.trim() ? { th: cue.th } : {}),
@@ -140,6 +143,11 @@ function buildUserMessage(
     sections.push(
       `PREVIOUS_CONTEXT_READ_ONLY\n${JSON.stringify(context)}`,
     );
+  }
+
+  if (nextContext.length) {
+    const following = nextContext.slice(0, 3).map(c => ({ id: c.id, zh: c.zh }));
+    sections.push(`NEXT_CONTEXT_READ_ONLY\n${JSON.stringify(following)}`);
   }
 
   const lines = batchCues.map(cue => ({
@@ -395,6 +403,7 @@ export async function translateSingleBatch(
   settings: AppSettings,
   signal?: AbortSignal,
   glossaryPrompt?: string,
+  nextContext: SubtitleCue[] = [],
 ): Promise<Record<number, string>> {
   throwIfAborted(signal);
 
@@ -421,7 +430,7 @@ export async function translateSingleBatch(
       .replace(/Chinese ASR homophone errors \(同音字\)/gi, 'English ASR errors')
       + '\nThe zh field contains English source dialogue. Translate it directly to Thai.',
   } : settings, glossaryPrompt);
-  const userMessage = buildUserMessage(batchCues, prevContextCues, glossaryPrompt);
+  const userMessage = buildUserMessage(batchCues, prevContextCues, glossaryPrompt, nextContext);
 
   const payload = {
     model,
@@ -629,12 +638,13 @@ export async function translateAllBatches(
       continue;
     }
 
-    // Build up to 3 previous active cues for dialogue continuity
+    // Build up to 6 previous active cues for dialogue continuity
+    const afterTarget = activeCues.findIndex(c => c.id === targetCues[targetCues.length - 1].id) + 1;
     const firstTargetIdx = activeCues.findIndex(cue => cue.id === targetCues[0].id);
     const prevContextCues =
       firstTargetIdx > 0
         ? activeCues
-            .slice(Math.max(0, firstTargetIdx - 3), firstTargetIdx)
+            .slice(Math.max(0, firstTargetIdx - 6), firstTargetIdx)
             .map(cue => ({
               ...cue,
               th: translatedLookup.get(cue.id) ?? cue.th,
@@ -666,6 +676,7 @@ export async function translateAllBatches(
         settings,
         signal,
         glossaryPrompt,
+        activeCues.slice(afterTarget, afterTarget + 3),
       );
     } catch (error) {
       if (
