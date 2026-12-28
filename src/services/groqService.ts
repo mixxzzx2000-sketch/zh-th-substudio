@@ -223,6 +223,12 @@ function buildTranscriptionFormData(
   return formData;
 }
 
+// Collapse clear phrase loops only on new ASR output, never on user edits.
+function cleanWhisperText(text: string): string {
+  return text.replace(/([\p{L}\p{N}]{4,48}?)(?:[\s\p{P}]*\1){2,}/gu, '$1')
+    .replace(/([\p{L}\p{N}]{2,3})(?:[\s\p{P}]*\1){4,}/gu, '$1$1');
+}
+
 export function applyHallucinationFilter(
   cues: SubtitleCue[],
   settings: AppSettings,
@@ -239,25 +245,31 @@ export function applyHallucinationFilter(
     .map(entry => entry.trim().normalize('NFKC').toLowerCase())
     .filter(Boolean);
 
-  let previousEnd = -Infinity;
-  let previousText = '';
-  let consecutiveCount = 0;
+  const keys = cues.map(cue => normalizeSubtitleText(cue.zh.trim()));
+  let runStart = 0;
+  let lastKept = -1;
+  return cues.map((cue, i) => {
+    const normalized = keys[i] ?? '';
+    const searchable = cue.zh.trim().normalize('NFKC').toLowerCase();
+    const prev = cues[i - 1];
+    if (prev && cue.start - prev.end > 1.2) runStart = i;
+    const kept = cues[lastKept];
+    const overlap = kept ? Math.min(kept.end, cue.end) - Math.max(kept.start, cue.start) : 0;
+    let duplicate = !!kept && normalized === keys[lastKept] && overlap > 0 &&
+      overlap >= 0.6 * Math.min(kept.end - kept.start, cue.end - cue.start);
 
-  return cues.map(cue => {
-    const text = cue.zh.trim();
-    const normalized = normalizeSubtitleText(text);
-    const searchable = text.normalize('NFKC').toLowerCase();
-
-    if (normalized) {
-      if (normalized === previousText && cue.start - previousEnd < 0.6) {
-        consecutiveCount += 1;
-      } else {
-        previousText = normalized;
-        consecutiveCount = 1;
+    // Require two complete prior cycles before suppressing a recurring sequence.
+    for (let period = 1; !duplicate && period <= 4; period++) {
+      const history = period === 1 && normalized.length <= 2 ? 3 : period * 2;
+      if (i - history < runStart) continue;
+      duplicate = true;
+      for (let j = i; j >= i - history + period; j--) {
+        if (!keys[j] || keys[j] !== keys[j - period]) {
+          duplicate = false;
+          break;
+        }
       }
     }
-
-    previousEnd = cue.end;
     const likelySilence = isFiniteNumber(cue.noSpeechProb) && cue.noSpeechProb > settings.noSpeechThreshold;
     const uncertain = isFiniteNumber(cue.avgLogprob) && cue.avgLogprob < settings.avgLogprobThreshold;
     let filterReason: string | undefined;
@@ -268,10 +280,11 @@ export function applyHallucinationFilter(
       filterReason = 'high-no-speech';
     } else if (blacklist.some(entry => searchable.includes(entry))) {
       filterReason = 'blacklist-match';
-    } else if (consecutiveCount > 2 && (likelySilence || uncertain)) {
+    } else if (duplicate) {
       filterReason = 'consecutive-duplicate';
     }
 
+    if (!filterReason) lastKept = i;
     return {
       ...cue,
       filteredOut: filterReason !== undefined,
@@ -496,7 +509,9 @@ export async function transcribeAudioChunks(
       if (!cue || cue.end > cue.start) continue;
       const next = chunkRawCues[i + 1];
       if (next && next.start === cue.start) {
-        next.zh = cue.zh + next.zh;
+        if (normalizeSubtitleText(cue.zh) !== normalizeSubtitleText(next.zh)) {
+          next.zh = cue.zh + next.zh;
+        }
         chunkRawCues.splice(i--, 1);
         continue;
       }
@@ -520,12 +535,16 @@ export async function transcribeAudioChunks(
     }
 
     for (const cue of chunkRawCues) {
+      if (settings.enableHallucinationFilter) cue.zh = cleanWhisperText(cue.zh);
       cue.id = nextId++;
       rawCues.push(cue);
     }
     completedInRun += 1;
 
-    const filteredChunkCues = applyHallucinationFilter(chunkRawCues, settings);
+    const startIndex = rawCues.length - chunkRawCues.length;
+    const contextStart = Math.max(0, startIndex - 12);
+    const filteredChunkCues = applyHallucinationFilter(rawCues.slice(contextStart), settings)
+      .slice(startIndex - contextStart);
     const transcribedUpToSec = chunk.offsetSeconds + chunk.durationSeconds;
 
     if (options?.onChunkCompleted) {
