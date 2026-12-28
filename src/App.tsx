@@ -412,44 +412,88 @@ function SegmentedControl<T extends string>({
   );
 }
 
-// A static landscape of fine contours. Only the three background blooms drift.
+// Decorative orbital artwork is mounted only before a video is loaded.
 const FilmLight = memo(function FilmLight() {
   return (
-    <svg aria-hidden="true" className="film-light" viewBox="0 0 960 540" preserveAspectRatio="none">
+    <svg className="film-light" aria-hidden="true" viewBox="0 0 960 540" preserveAspectRatio="xMidYMid slice">
       <defs>
-        <linearGradient id="crest" x1="0" y1="0" x2="1" y2="0">
-          <stop stopColor="#69dfff" />
-          <stop offset=".24" stopColor="#3385ff" />
-          <stop offset=".50" stopColor="#406bff" stopOpacity=".13" />
-          <stop offset=".75" stopColor="#6486ff" />
-          <stop offset="1" stopColor="#c49dff" />
-        </linearGradient>
-        <linearGradient id="swell" x2="0" y2="1">
-          <stop stopColor="#8bddff" stopOpacity=".48" />
-          <stop offset=".21" stopColor="#0073ff" stopOpacity=".5" />
-          <stop offset="1" stopColor="#0031a2" stopOpacity="0" />
-        </linearGradient>
-        <radialGradient id="tide" cx="82%" cy="18%" r="65%">
-          <stop stopColor="#9788ff" stopOpacity=".65" />
-          <stop offset=".45" stopColor="#4052fc" stopOpacity=".52" />
-          <stop offset="1" stopColor="#1b2653" stopOpacity="0" />
+        <radialGradient id="halo">
+          <stop stopColor="#ffc06a"/><stop offset=".43" stopColor="#fa842d" stopOpacity=".8"/>
+          <stop offset=".61" stopColor="#b65b2d" stopOpacity=".33"/><stop offset="1" stopColor="#0c2225" stopOpacity="0"/>
         </radialGradient>
+        <radialGradient id="umbra" cx=".27" cy=".29" r=".75">
+          <stop stopColor="#071718"/><stop offset=".7" stopColor="#102b2b"/>
+          <stop offset=".9" stopColor="#35645d"/><stop offset=".98" stopColor="#b49267"/><stop offset="1" stopColor="#ffcd8e"/>
+        </radialGradient>
+        <linearGradient id="dust" x1="0" x2="1" y1="0" y2="0">
+          <stop stopColor="#7cd5c1" stopOpacity="0"/><stop offset=".25" stopColor="#9bd8c3"/>
+          <stop offset=".58" stopColor="#ffe2ac"/><stop offset=".8" stopColor="#f99a4c"/>
+          <stop offset="1" stopColor="#ff9048" stopOpacity="0"/>
+        </linearGradient>
+        <clipPath id="orb-cut"><circle r="147"/></clipPath>
       </defs>
-      <path fill="url(#tide)" d="M290 395 C700 357 723 50 985 141 L985 530 H290Z" />
-      <path fill="url(#swell)" d="M-10 250 C178 270 209 452 518 352 S824 170 981 241 V570 H-10Z" />
-      <g fill="none" stroke="url(#crest)" strokeWidth="1.2">
-        {Array.from({ length: 46 }, (_, i) => (
-          <path key={i} opacity={0.78 - i * 0.015}
-            d={`M-20 ${247 + i * 2} C178 ${262 + i * 6} 209 ${452 - i * 3.1} 518 ${352 + i * 1.8} S824 ${170 + i * 6} 981 ${241 + i * 2.5}`} />
-        ))}
-        {Array.from({ length: 48 }, (_, i) => (
-          <path key={i} opacity={0.66 - i * 0.012}
-            d={`M-20 ${406 - i * 2.8} C320 ${199 + i * 4} 371 ${571 - i * 3} 657 ${275 + i * 1.8} S853 ${185 + i * 3} 1000 ${97 + i * 6}`} />
-        ))}
+      <g transform="translate(701 262)">
+        <circle r="326" fill="url(#halo)" cx="42" cy="-36"/>
+        {Array.from({length:116},(_,i) => <circle key={i} cx={(i*347)%950-690} cy={(i*i*13+i*7)%537-262}
+          fill={i%4 ? '#acf0d4':'#ffd495'} opacity={.15+(i%9)*.07} r={i%12===0?2:.85}/>)}
+        <g fill="none" stroke="#b1d8c3">
+          <circle r="211" strokeOpacity=".22" strokeDasharray="2 8" strokeWidth="5"/>
+          <circle r="224" strokeOpacity=".16"/><circle r="278" strokeOpacity=".14"/>
+        </g>
+        <g transform="rotate(-27)" fill="none" stroke="url(#dust)">
+          {Array.from({length:24},(_,i)=><ellipse key={i} rx={224+i*8} ry={49+i*1.9}
+            strokeWidth={i%8===0?2:.8} opacity={.27+(i%5)*.1}/>)}
+        </g>
+        <g className="solar-core">
+          <circle r="149" fill="#ffd08b"/>
+          <circle r="147" fill="url(#umbra)" cx="-2" cy="2"/>
+          <g clipPath="url(#orb-cut)" transform="rotate(-27)" fill="none" stroke="#addac6">
+            {Array.from({length:55},(_,i)=><path key={i} opacity={.028+(i%6)*.011}
+              d={`M-160 ${i*6-170} Q0 ${i*6-116} 160 ${i*6-170}`} strokeWidth={i%4+1}/>)}
+          </g>
+        </g>
+        <g transform="rotate(-27)" fill="none" stroke="url(#dust)">
+          {Array.from({length:32},(_,i)=><path key={i}
+            d={`M${-211-i*8} 0 a${211+i*8} ${43+i*2} 0 0 0 ${422+i*16} 0`}
+            strokeWidth={i===8?5:i%7===0?2.5:1} opacity={i===8?1:.2+(i%6)*.11}/>)}
+        </g>
+        <g className="satellites">
+          <circle cx="-175" cy="-119" r="5" fill="#ffe1ae"/>
+          <circle cx="91" cy="190" r="9" fill="#88c9b0"/>
+          <path d="M145 -170l3 17 17 3-17 3-3 17-3-17-17-3 17-3z" fill="#fff0b6"/>
+        </g>
       </g>
     </svg>
   );
 });
+
+// A single short-lived layer per interaction, outside video and editor content.
+function scatterLight(event: MouseEvent<HTMLDivElement>) {
+  const target = event.target instanceof Element ? event.target.closest('button') : null;
+  if (!target || target.disabled || !target.animate || target.closest('.cinema,.cue-row,.settings-sheet') ||
+      matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const rect = target.getBoundingClientRect();
+  const x = event.detail ? event.clientX : rect.left + rect.width / 2;
+  const y = event.detail ? event.clientY : rect.top + rect.height / 2;
+  const layer = document.createElement('div');
+  layer.className = 'stardust';
+  layer.setAttribute('aria-hidden','true');
+  layer.style.left = x + 'px';
+  layer.style.top = y + 'px';
+  document.body.appendChild(layer);
+  for (let i = 0; i < 14; i++) {
+    const dot = document.createElement('i');
+    layer.appendChild(dot);
+    const dx = Math.sin(i * 2.4) * (14 + i * 2.6);
+    const dy = Math.cos(i * 2.4) * 20 - 10 - i * 2.8;
+    dot.animate([
+      { opacity: 0, transform: 'scale(.2)' },
+      { opacity: .9, offset: .17, transform: `translate(${dx*.38}px,${dy*.3}px) rotate(45deg)` },
+      { opacity: 0, transform: `translate(${dx}px,${dy}px) rotate(170deg) scale(.12)` }
+    ], {duration: 710+i*31, easing: 'cubic-bezier(.18,.61,.24,1)', fill: 'both'});
+  }
+  window.setTimeout(() => layer.remove(), 1180);
+}
 
 const EXPORT_MODES: Segment<ExportMode>[] = DISPLAY_MODES.filter(
   (mode): mode is Segment<ExportMode> => mode.value !== 'off',
@@ -3397,7 +3441,7 @@ export default function App() {
   }
 
   return (
-    <div className="studio">
+    <div className="studio" onClickCapture={scatterLight}>
       <header className="topbar primary-glass" data-processing={isProcessing}>
         <h1 className="brand">
           <span className="app-mark" aria-hidden="true">
@@ -3407,8 +3451,8 @@ export default function App() {
             </svg>
           </span>
           <span className="brand-meta">
-            <span className="brand-name">ZH→TH SubStudio</span>
-            <small className="brand-sub">Obsidian Cinema</small>
+            <span className="brand-name">SubStudio</span>
+            <small className="brand-sub">EN · ZH → TH</small>
           </span>
         </h1>
 
@@ -3742,9 +3786,9 @@ export default function App() {
                 <button type="button" className="drop-target" disabled={isProcessing}
                   onClick={() => fileRef.current?.click()} aria-label="นำเข้าวิดีโอ">
                   <FilmLight />
-                  <span className="upload-emblem"><Upload size={32} strokeWidth={1.75} /></span>
+                  <span className="upload-emblem"><Upload size={29} strokeWidth={1.75} /></span>
                   <strong>{dragging ? 'ปล่อยไฟล์เพื่อเปิด' : cloudProject ? 'เชื่อมวิดีโอต้นฉบับ' : 'นำเข้าวิดีโอ'}</strong>
-                  <span>{cloudProject?.media ? `เลือก ${cloudProject.media.name}` : 'ลากไฟล์มาวางที่นี่ หรือแตะเพื่อเลือก'}</span>
+                  <span>{cloudProject?.media ? `เลือก ${cloudProject.media.name}` : 'แตะเพื่อเลือกไฟล์ หรือลากมาวางที่นี่'}</span>
                   <small>MP4 <i /> MOV <i /> MKV</small>
                 </button>
               )}
