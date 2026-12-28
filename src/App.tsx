@@ -467,34 +467,6 @@ const FilmLight = memo(function FilmLight() {
   );
 });
 
-// A single short-lived layer per interaction, outside video and editor content.
-function scatterLight(event: MouseEvent<HTMLDivElement>) {
-  const target = event.target instanceof Element ? event.target.closest('button') : null;
-  if (!target || target.disabled || !target.animate || target.closest('.cinema,.cue-row,.settings-sheet') ||
-      matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  const rect = target.getBoundingClientRect();
-  const x = event.detail ? event.clientX : rect.left + rect.width / 2;
-  const y = event.detail ? event.clientY : rect.top + rect.height / 2;
-  const layer = document.createElement('div');
-  layer.className = 'stardust';
-  layer.setAttribute('aria-hidden','true');
-  layer.style.left = x + 'px';
-  layer.style.top = y + 'px';
-  document.body.appendChild(layer);
-  for (let i = 0; i < 14; i++) {
-    const dot = document.createElement('i');
-    layer.appendChild(dot);
-    const dx = Math.sin(i * 2.4) * (14 + i * 2.6);
-    const dy = Math.cos(i * 2.4) * 20 - 10 - i * 2.8;
-    dot.animate([
-      { opacity: 0, transform: 'scale(.2)' },
-      { opacity: .9, offset: .17, transform: `translate(${dx*.38}px,${dy*.3}px) rotate(45deg)` },
-      { opacity: 0, transform: `translate(${dx}px,${dy}px) rotate(170deg) scale(.12)` }
-    ], {duration: 710+i*31, easing: 'cubic-bezier(.18,.61,.24,1)', fill: 'both'});
-  }
-  window.setTimeout(() => layer.remove(), 1180);
-}
-
 const EXPORT_MODES: Segment<ExportMode>[] = DISPLAY_MODES.filter(
   (mode): mode is Segment<ExportMode> => mode.value !== 'off',
 );
@@ -1110,26 +1082,35 @@ export default function App() {
     setVideoURL(nextUrl);
   }, []);
 
+  const libraryReadId = useRef(0);
   const refreshLibrary = useCallback(
-    async (showSpinner = false, includeInspection = false) => {
+    async (showSpinner = false, includeInspection = false, inspectEmpty = false) => {
+      const request = ++libraryReadId.current;
       if (showSpinner) setLibraryLoading(true);
-      if (includeInspection) setInspectingLibraryStorage(true);
+      if (inspectEmpty) setLibraryInspection(null);
       try {
         const items = await listLibraryItems();
-        const summary = await getStorageSummary(items);
+        if (request !== libraryReadId.current) return;
         setLibraryItems(items);
-        libraryCloudRefresh();
-        setLibrarySummary(summary);
         setLibraryError(null);
-        if (includeInspection) {
+        setLibraryLoading(false);
+        libraryCloudRefresh();
+        void getStorageSummary(items).then(summary => {
+          if (request === libraryReadId.current) setLibrarySummary(summary);
+        }).catch(() => { /* Storage estimates are optional. */ });
+        if (includeInspection || (inspectEmpty && items.length === 0)) {
+          setInspectingLibraryStorage(true);
           try {
             const inspection = await inspectLibraryStorage(items);
-            setLibraryInspection(inspection);
+            if (request === libraryReadId.current) setLibraryInspection(inspection);
           } catch {
-            // Keep prior inspection if storage scan fails transiently.
+            if (request === libraryReadId.current && inspectEmpty) {
+              setLibraryError('ตรวจไฟล์ในเครื่องไม่สำเร็จ กรุณาลองอ่านคลังอีกครั้ง');
+            }
           }
         }
       } catch (error) {
+        if (request !== libraryReadId.current) return;
         const message = errorMessage(error);
         setLibraryError(message);
         // Still fetch real device storage usage even if IndexedDB failed to open.
@@ -1141,8 +1122,10 @@ export default function App() {
           persisted: device.persisted,
         }));
       } finally {
-        if (showSpinner) setLibraryLoading(false);
-        if (includeInspection) setInspectingLibraryStorage(false);
+        if (request === libraryReadId.current) {
+          setLibraryLoading(false);
+          setInspectingLibraryStorage(false);
+        }
       }
     },
     [libraryCloudRefresh],
@@ -1271,9 +1254,12 @@ export default function App() {
   }, [refreshLibrary]);
 
   useEffect(() => {
-    if (libraryOpen) {
-      void refreshLibrary(false, false);
-    }
+    if (!libraryOpen) return;
+    const reload = () => { void refreshLibrary(true, false, true); };
+    reload();
+    const restore = (e: PageTransitionEvent) => { if (e.persisted) reload(); };
+    window.addEventListener('pageshow', restore);
+    return () => window.removeEventListener('pageshow', restore);
   }, [libraryOpen, refreshLibrary]);
 
   useEffect(() => {
@@ -3441,7 +3427,7 @@ export default function App() {
   }
 
   return (
-    <div className="studio" onClickCapture={scatterLight}>
+    <div className="studio">
       <header className="topbar primary-glass" data-processing={isProcessing}>
         <h1 className="brand">
           <span className="app-mark" aria-hidden="true">
@@ -3480,7 +3466,7 @@ export default function App() {
             <Library size={18} />
             <span>คลังวิดีโอ</span>
             <b className="library-badge" data-nonempty={cloudLibrary.items.length > 0}>
-              {cloudLibrary.items.length}
+              {libraryLoading && !cloudLibrary.items.length ? "…" : cloudLibrary.items.length}
             </b>
           </button>
           <label className="model-picker control-glass">
@@ -4489,6 +4475,7 @@ export default function App() {
           activeLibraryId={activeLibraryId}
           loading={libraryLoading}
           loadError={libraryError}
+          onRetryRead={() => void refreshLibrary(true, false, true)}
           recovering={recoveringLibrary}
           purging={purgingLibrary}
           openingId={openingLibraryId}

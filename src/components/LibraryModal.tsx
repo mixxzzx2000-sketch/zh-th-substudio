@@ -43,6 +43,7 @@ export interface LibraryModalProps {
   activeLibraryId: string | null;
   loading?: boolean;
   loadError?: string | null;
+  onRetryRead?: () => void;
   recovering?: boolean;
   purging?: boolean;
   openingId: string | null;
@@ -97,6 +98,7 @@ function LibraryPage({
   activeLibraryId,
   loading = false,
   loadError = null,
+  onRetryRead,
   recovering = false,
   purging = false,
   openingId,
@@ -607,7 +609,7 @@ function LibraryPage({
                   </button>
                 )}
 
-                {onPurgeOrphans && (
+                {onPurgeOrphans && items.length > 0 && !loadError && (
                   <button
                     type="button"
                     className="glass-btn library-btn-compact"
@@ -747,62 +749,24 @@ function LibraryPage({
                 <Captions />
               </i>
             </div>
-            <h2>คลังวิดีโอยังว่างอยู่</h2>
-            <p>
-              เลือกวิดีโอและแปลซับไตเติล จากนั้นกดปุ่ม “บันทึกลงคลัง”
-              เพื่อเก็บไว้เปิดดูซ้ำได้ทันทีโดยไม่ต้องเลือกไฟล์ใหม่ทุกครั้ง
-            </p>
-            {realUsageBytes !== null && realUsageBytes > 0 && (
-              <p style={{ marginTop: 6, opacity: 0.9 }}>
-                ตรวจพบพื้นที่เว็บใช้งานจริง{' '}
-                <strong>{formatLibrarySize(realUsageBytes)}</strong> —
-                สามารถกดสแกนกู้ไฟล์ตกค้างเพื่อเปิดดู หรือล้างไฟล์ขยะค้างระบบได้จากปุ่มด้านล่าง
-              </p>
-            )}
-            {(onRecoverOrphans || onPurgeOrphans) && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 10, marginTop: 12 }}>
-                {onRecoverOrphans && (
-                  <button
-                    type="button"
-                    className="glass-btn"
-                    disabled={busy}
-                    onClick={() => void handleRunRecovery()}
-                  >
-                    {recovering ? (
-                      <>
-                        <Loader2 size={16} className="spin" aria-hidden="true" />
-                        <span>กำลังสแกนไฟล์ตกค้าง...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Search size={16} aria-hidden="true" />
-                        <span>สแกนกู้ไฟล์ตกค้าง</span>
-                      </>
-                    )}
-                  </button>
-                )}
-                {onPurgeOrphans && (
-                  <button
-                    type="button"
-                    className="glass-btn"
-                    disabled={busy}
-                    onClick={() => void handleRequestPurge()}
-                  >
-                    {purging || checkingPurge ? (
-                      <>
-                        <Loader2 size={16} className="spin" aria-hidden="true" />
-                        <span>{checkingPurge ? 'กำลังตรวจสอบ...' : 'กำลังล้าง...'}</span>
-                      </>
-                    ) : (
-                      <>
-                        <Trash2 size={16} aria-hidden="true" />
-                        <span>ล้างไฟล์ขยะค้างระบบ</span>
-                      </>
-                    )}
-                  </button>
-                )}
-              </div>
-            )}
+            <h2 role="status">{loadError ? 'ยังอ่านคลังไม่ได้'
+              : inspectingStorage || cloudStatus?.busy ? 'กำลังตรวจรายการและไฟล์วิดีโอ…'
+              : storageInspection?.totalRecoverableCount ? `พบวิดีโอที่อาจกู้ได้ ${storageInspection.totalRecoverableCount} ไฟล์`
+              : storageInspection?.warnings.length ? 'ตรวจพื้นที่เก็บไฟล์ได้บางส่วน'
+              : 'ยังไม่พบรายการในคลังนี้'}</h2>
+            {storageInspection && <p>
+              ไฟล์ใน OPFS {storageInspection.opfsTotalFiles} · วิดีโอใน IndexedDB {storageInspection.idbTotalBlobs}
+            </p>}
+            {storageInspection?.warnings[0] && <p role="alert">{storageInspection.warnings[0]}</p>}
+            <p>หากเคยบันทึกไว้ ให้เปิดเว็บด้วยเบราว์เซอร์และโปรไฟล์เดิม หรือเปิดจากไอคอนแอปที่เคยใช้ อย่าเพิ่งล้างข้อมูลเว็บไซต์</p>
+            <div style={{display:'flex', flexWrap:'wrap', justifyContent:'center', gap:12, marginTop:14}}>
+              {onRetryRead && <button type="button" className="glass-btn" disabled={busy || loading}
+                onClick={onRetryRead}>อ่านคลังอีกครั้ง</button>}
+              {onRecoverOrphans && !loadError && <button type="button" className="glass-btn-primary"
+                disabled={busy || loading} onClick={() => void handleRunRecovery()}>
+                <Search size={16} aria-hidden="true" />{recovering ? 'กำลังกู้ไฟล์…' : 'สแกนกู้ไฟล์ตกค้าง'}
+              </button>}
+            </div>
           </div>
         ) : (
           <div className="library-grid">
